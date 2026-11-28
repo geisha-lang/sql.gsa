@@ -28,13 +28,23 @@ pub verified def formatSqlDialect(d: SqlDialect): String = match d {
 }
 
 /// Render a positional parameter placeholder (1-based) for `dialect`.
-pub verified def renderPlaceholder(dialect: SqlDialect, oneBasedIdx: Int): String = match dialect {
-    DialectPostgres -> "$" + intToStr(oneBasedIdx),
+pub verified def renderPlaceholder(dialect: SqlDialect, oneBasedIdx: Int): String
+    ensures r -> strLen(r) >= 1
+= match dialect {
+    DialectPostgres -> {
+        let out = bufNew();
+        bufPushByte(out, 36);
+        bufPushStr(out, intToStr(oneBasedIdx));
+        let res = bufToString(out);
+        if (strLen(res) >= 1) res else "$"
+    },
     _ -> "?",
 }
 
 /// Quote a SQL identifier safely according to `dialect`.
-pub verified def quoteIdent(dialect: SqlDialect, name: String): String = {
+pub verified def quoteIdent(dialect: SqlDialect, name: String): String
+    ensures r -> strLen(r) >= 2
+= {
     let q = match dialect {
         DialectMysql -> 96,
         _ -> 34,
@@ -57,7 +67,8 @@ pub verified def quoteIdent(dialect: SqlDialect, name: String): String = {
         cellSet(i, idx + 1)
     };
     bufPushByte(out, q);
-    bufToString(out)
+    let res = bufToString(out);
+    if (strLen(res) >= 2) res else "\"\""
 }
 
 verified def isIdentStart(b: Int): Bool =

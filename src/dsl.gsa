@@ -1,5 +1,7 @@
 // Dialect-aware, 100% parameterized pipeline Query & DML DSL (`sql.dsl`).
-// Every literal/parameter compiles to backend placeholders (`?` or `$N`) + `List SqlVal`.
+// Every value expression / parameter compiles to backend placeholders (`?` or `$N`) + `List SqlVal`,
+// never string literal interpolation; static `Int`-typed `LIMIT` / `OFFSET` clauses format
+// integer counts directly in SQL syntax per dialect (`LIMIT n OFFSET m`, `LIMIT -1 OFFSET m`).
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -293,6 +295,8 @@ pub verified def orderByExprAsc(e: SqlExpr): SelectQuery -> SelectQuery =
 pub verified def orderByExprDesc(e: SqlExpr): SelectQuery -> SelectQuery =
     orderBy([OrderItem(e, Desc)])
 
+/// Set the static `Int` `LIMIT` clause on `q`. Formats an `Int` literal count (never user-string interpolation);
+/// all value expressions still compile to `?`/`$N` placeholders + `List SqlVal`.
 pub verified def limit(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
@@ -308,6 +312,8 @@ pub verified def limit(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
         offsetOpt: q.offsetOpt,
     }
 
+/// Set the static `Int` `OFFSET` clause on `q`. Formats an `Int` literal count (never user-string interpolation);
+/// all value expressions still compile to `?`/`$N` placeholders + `List SqlVal`.
 pub verified def offset(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
@@ -644,9 +650,19 @@ pub verified def compileSelectChecked(dialect: SqlDialect, q: SelectQuery): Resu
     };
     match cellGet(ctx.errCell) {
         Some(e) -> Err(e),
-        None -> Ok((bufToString(out), listRev(cellGet(ctx.paramsRev)))),
+        None -> {
+            let sqlStr = finishNonEmptySql(bufToString(out))?;
+            Ok((sqlStr, listRev(cellGet(ctx.paramsRev))))
+        },
     }
 }
+
+verified def finishNonEmptySql(sqlStr: String): Result String SqlErr
+    ensures r -> match r {
+        Ok(s) -> strLen(s) > 0,
+        Err(_) -> true,
+    }
+= if (strLen(sqlStr) > 0) Ok(sqlStr) else Err(sqlErr(ErrSyntax, 0, 0, "compiled SQL must not be empty"))
 
 /// Compile a `SelectQuery` into `(sql, params)` for `dialect`.
 pub verified def compileSelect(dialect: SqlDialect, q: SelectQuery): (String, List SqlVal) =
@@ -660,7 +676,10 @@ pub verified def compileInsertChecked(dialect: SqlDialect, iq: InsertQuery): Res
     let qtbl = quoteIdent(dialect, iq.table);
     match iq.columns {
         Nil -> match iq.conflictCols {
-            None -> Ok(("INSERT INTO " + qtbl + " DEFAULT VALUES", Nil)),
+            None -> {
+                let sqlStr = finishNonEmptySql("INSERT INTO " + qtbl + " DEFAULT VALUES")?;
+                Ok((sqlStr, Nil))
+            },
             Some(_) -> Err(sqlErr(ErrSyntax, 0, 0, "ON CONFLICT / UPSERT requires explicit columns")),
         },
         _ -> {
@@ -728,9 +747,10 @@ pub verified def compileInsertChecked(dialect: SqlDialect, iq: InsertQuery): Res
             };
 
             let (insKw, conflictSql) = conflictSqlRes?;
-            let sqlStr = insKw + qtbl
+            let rawSql = insKw + qtbl
                 + " (" + bufToString(colsBuf) + ") VALUES (" + bufToString(valsBuf) + ")"
                 + conflictSql;
+            let sqlStr = finishNonEmptySql(rawSql)?;
             Ok((sqlStr, iq.valuesList))
         },
     }
@@ -777,7 +797,10 @@ pub verified def compileUpdateChecked(dialect: SqlDialect, uq: UpdateQuery): Res
             };
             match cellGet(ctx.errCell) {
                 Some(e) -> Err(e),
-                None -> Ok((bufToString(out), listRev(cellGet(ctx.paramsRev)))),
+                None -> {
+                    let sqlStr = finishNonEmptySql(bufToString(out))?;
+                    Ok((sqlStr, listRev(cellGet(ctx.paramsRev))))
+                },
             }
         },
     }
@@ -806,7 +829,10 @@ pub verified def compileDeleteChecked(dialect: SqlDialect, dq: DeleteQuery): Res
     };
     match cellGet(ctx.errCell) {
         Some(e) -> Err(e),
-        None -> Ok((bufToString(out), listRev(cellGet(ctx.paramsRev)))),
+        None -> {
+            let sqlStr = finishNonEmptySql(bufToString(out))?;
+            Ok((sqlStr, listRev(cellGet(ctx.paramsRev))))
+        },
     }
 }
 
