@@ -1,0 +1,325 @@
+// Result set containers (`SqlRow`, `SqlRows`) and `std.codec`-style `RowDecoder` combinators (`sql.row`).
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev}
+use std.str.{intToStr}
+use std.map.{StrMap, strMapNew, strMapInsert, strMapGet}
+use sql.value.{
+    SqlBytes, SqlVal, SqlNull,
+    SqlErr, ErrNotFound, ErrDecode, ErrNullValue, ErrTypeMismatch,
+    sqlErr, sqlDecodeErr, withErrCol, sqlValTypeName,
+    FromSql, fromSql
+}
+
+/// Single materialized database row with O(1) column-name lookup and O(1) positional access.
+pub data SqlRow {
+    MkSqlRow {
+        colNames: ImmArray String,
+        colIndex: StrMap Int,
+        values: ImmArray SqlVal,
+    },
+}
+
+/// Materialized query result set (`colNames` + `rows`).
+pub data SqlRows {
+    MkSqlRows {
+        colNames: ImmArray String,
+        colIndex: StrMap Int,
+        rows: ImmArray (ImmArray SqlVal),
+    },
+}
+
+/// Build a column-name index map from column names.
+pub def buildColIndex(names: ImmArray String): StrMap Int = {
+    let m: StrMap Int = strMapNew();
+    let n = immArrayLen(names);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        strMapInsert(m, immArrayGet(names, idx), idx);
+        cellSet(i, idx + 1)
+    };
+    m
+}
+
+/// Construct `SqlRows` from column names and row arrays.
+pub def makeSqlRows(colNames: ImmArray String, rows: ImmArray (ImmArray SqlVal)): SqlRows =
+    MkSqlRows {
+        colNames: colNames,
+        colIndex: buildColIndex(colNames),
+        rows: rows,
+    }
+
+/// Empty `SqlRows`.
+pub def emptySqlRows(): SqlRows =
+    makeSqlRows(arrayFreeze(arrayNew(0, "")), arrayFreeze(arrayNew(0, arrayFreeze(arrayNew(0, SqlNull)))))
+
+/// Number of rows in `SqlRows`.
+pub def rowsCount(rs: SqlRows): Int = immArrayLen(rs.rows)
+
+/// Number of columns in `SqlRows`.
+pub def colsCount(rs: SqlRows): Int = immArrayLen(rs.colNames)
+
+/// Column name at `colIdx`.
+pub def colNameAt(rs: SqlRows, colIdx: Int): String = immArrayGet(rs.colNames, colIdx)
+
+/// Extract row `rowIdx` as a `SqlRow`.
+pub def rowAt(rs: SqlRows, rowIdx: Int): Result SqlRow SqlErr =
+    if (rowIdx < 0 || rowIdx >= immArrayLen(rs.rows)) {
+        Err(sqlErr(ErrNotFound, 0, 0, "row index " + intToStr(rowIdx) + " out of bounds"))
+    } else {
+        Ok(MkSqlRow {
+            colNames: rs.colNames,
+            colIndex: rs.colIndex,
+            values: immArrayGet(rs.rows, rowIdx),
+        })
+    }
+
+/// Convert `SqlRows` into a `List SqlRow`.
+pub def rowsToList(rs: SqlRows): List SqlRow = {
+    let n = immArrayLen(rs.rows);
+    let acc = cellNew(Nil);
+    let i = cellNew(n - 1);
+    while (cellGet(i) >= 0) {
+        let idx = cellGet(i);
+        let r = MkSqlRow {
+            colNames: rs.colNames,
+            colIndex: rs.colIndex,
+            values: immArrayGet(rs.rows, idx),
+        };
+        cellSet(acc, Cons(r, cellGet(acc)));
+        cellSet(i, idx - 1)
+    };
+    cellGet(acc)
+}
+
+/// Number of columns in a `SqlRow`.
+pub def rowColCount(row: SqlRow): Int = immArrayLen(row.values)
+
+/// Get raw `SqlVal` by column index.
+pub def rowGetValAt(row: SqlRow, idx: Int): Result SqlVal SqlErr =
+    if (idx < 0 || idx >= immArrayLen(row.values)) {
+        Err(sqlErr(ErrNotFound, 0, 0, "column index " + intToStr(idx) + " out of bounds"))
+    } else {
+        Ok(immArrayGet(row.values, idx))
+    }
+
+/// Get raw `SqlVal` by column name.
+pub def rowGetVal(row: SqlRow, name: String): Result SqlVal SqlErr =
+    match strMapGet(row.colIndex, name) {
+        None -> Err(sqlDecodeErr(ErrNotFound, name, "column '" + name + "' not found")),
+        Some(idx) -> rowGetValAt(row, idx),
+    }
+
+/// Get typed value by column name using `FromSql`.
+pub def rowGet(row: SqlRow, name: String): forall a. (FromSql a) => (SqlRow, String) -> Result a SqlErr = {
+    let v = rowGetVal(row, name)?;
+    match fromSql(v) {
+        Ok(x) -> Ok(x),
+        Err(e) -> Err(withErrCol(e, name)),
+    }
+}
+
+/// Get typed value by column index using `FromSql`.
+pub def rowGetAt(row: SqlRow, idx: Int): forall a. (FromSql a) => (SqlRow, Int) -> Result a SqlErr = {
+    let v = rowGetValAt(row, idx)?;
+    match fromSql(v) {
+        Ok(x) -> Ok(x),
+        Err(e) -> {
+            let cname =
+                if (idx >= 0 && idx < immArrayLen(row.colNames)) immArrayGet(row.colNames, idx)
+                else "#" + intToStr(idx);
+            Err(withErrCol(e, cname))
+        },
+    }
+}
+
+// ---- Value & Row Decoders (aligned with `std.codec`) ----
+
+/// Decoder from a single `SqlVal` to `a`.
+pub data ValDecoder a {
+    ValDecoder(SqlVal -> Result a SqlErr),
+}
+
+/// Run a `ValDecoder` on a `SqlVal`.
+pub def runVal(dec: ValDecoder a, v: SqlVal): Result a SqlErr = match dec {
+    ValDecoder(f) -> f(v),
+}
+
+/// Generic `ValDecoder` backed by any `FromSql` instance.
+pub def fromSqlVal(): forall a. (FromSql a) => () -> ValDecoder a =
+    ValDecoder((v) -> fromSql(v))
+
+/// Decode raw `SqlVal`.
+pub def sqlVal: ValDecoder SqlVal = ValDecoder((v) -> Ok(v))
+
+/// Decode `Bool`.
+pub def bool: ValDecoder Bool = ValDecoder((v) -> fromSql(v))
+
+/// Decode 32-bit `Int` (bounds-checked).
+pub def int: ValDecoder Int = ValDecoder((v) -> fromSql(v))
+
+/// Decode 64-bit `Int64`.
+pub def i64: ValDecoder Int64 = ValDecoder((v) -> fromSql(v))
+
+/// Decode `Float` (`f64`).
+pub def float: ValDecoder Float = ValDecoder((v) -> fromSql(v))
+
+/// Decode `String` (`TEXT`).
+pub def text: ValDecoder String = ValDecoder((v) -> fromSql(v))
+
+/// Decode `SqlBytes` (`BLOB`).
+pub def blob: ValDecoder SqlBytes = ValDecoder((v) -> fromSql(v))
+
+/// Wrap any `ValDecoder` as nullable (`SqlNull` -> `None`).
+pub def nullable(inner: ValDecoder a): ValDecoder (Option a) =
+    ValDecoder((v) -> match v {
+        SqlNull -> Ok(None),
+        _ -> {
+            let x = runVal(inner, v)?;
+            Ok(Some(x))
+        },
+    })
+
+/// First-class combinator decoder from a `SqlRow` to `a`.
+pub data RowDecoder a {
+    RowDecoder(SqlRow -> Result a SqlErr),
+}
+
+/// Decode one `SqlRow` using a `RowDecoder`.
+pub def decodeRow(dec: RowDecoder a, row: SqlRow): Result a SqlErr = match dec {
+    RowDecoder(f) -> f(row),
+}
+
+/// Decode all rows in `SqlRows` into a `List a`, stopping at the first error.
+pub def decodeRows(dec: RowDecoder a, rs: SqlRows): Result (List a) SqlErr = {
+    let n = immArrayLen(rs.rows);
+    let i = cellNew(0);
+    let acc = cellNew(Nil);
+    let errOpt: Cell (Option SqlErr) = cellNew(None);
+    while (cellGet(i) < n && match cellGet(errOpt) { None -> true, Some(_) -> false }) {
+        let idx = cellGet(i);
+        let r = MkSqlRow {
+            colNames: rs.colNames,
+            colIndex: rs.colIndex,
+            values: immArrayGet(rs.rows, idx),
+        };
+        match decodeRow(dec, r) {
+            Ok(item) -> cellSet(acc, Cons(item, cellGet(acc))),
+            Err(e) -> cellSet(errOpt, Some(e)),
+        };
+        cellSet(i, idx + 1)
+    };
+    match cellGet(errOpt) {
+        Some(e) -> Err(e),
+        None -> Ok(listRev(cellGet(acc))),
+    }
+}
+
+/// Left-to-right pipeline operator for `RowDecoder` chains.
+pub def (|>)(x: a, f: a -> b): b = f(x)
+
+/// Decoder that always succeeds with `x`.
+pub def succeed(x: a): RowDecoder a =
+    RowDecoder((_) -> Ok(x))
+
+/// Decoder that always fails with `msg`.
+pub def fail(msg: String): RowDecoder a =
+    RowDecoder((_) -> Err(sqlErr(ErrDecode, 0, 0, msg)))
+
+/// Functor map over `RowDecoder`.
+pub def map(f: a -> b, dec: RowDecoder a): RowDecoder b =
+    RowDecoder((r) -> match decodeRow(dec, r) {
+        Ok(a) -> Ok(f(a)),
+        Err(e) -> Err(e),
+    })
+
+/// Applicative apply over `RowDecoder`.
+pub def apply(df: RowDecoder (a -> b), da: RowDecoder a): RowDecoder b =
+    RowDecoder((r) -> match decodeRow(df, r) {
+        Err(e) -> Err(e),
+        Ok(f) -> match decodeRow(da, r) {
+            Err(e2) -> Err(e2),
+            Ok(a) -> Ok(f(a)),
+        },
+    })
+
+/// Monadic bind over `RowDecoder`.
+pub def andThen(f: a -> RowDecoder b, dec: RowDecoder a): RowDecoder b =
+    RowDecoder((r) -> match decodeRow(dec, r) {
+        Err(e) -> Err(e),
+        Ok(a) -> decodeRow(f(a), r),
+    })
+
+pub def (<$>)(f: a -> b, dec: RowDecoder a): RowDecoder b = map(f, dec)
+pub def (<*>)(df: RowDecoder (a -> b), da: RowDecoder a): RowDecoder b = apply(df, da)
+pub def (>>=)(dec: RowDecoder a, f: a -> RowDecoder b): RowDecoder b = andThen(f, dec)
+
+/// Alternative choice between two `RowDecoder`s.
+pub def (<|>)(d1: RowDecoder a, d2: RowDecoder a): RowDecoder a =
+    RowDecoder((r) -> match decodeRow(d1, r) {
+        Ok(x) -> Ok(x),
+        Err(_) -> decodeRow(d2, r),
+    })
+
+/// Decode a required named column directly.
+pub def field(name: String, vdec: ValDecoder a): RowDecoder a =
+    RowDecoder((r) -> {
+        let v = rowGetVal(r, name)?;
+        match runVal(vdec, v) {
+            Ok(x) -> Ok(x),
+            Err(e) -> Err(withErrCol(e, name)),
+        }
+    })
+
+/// Decode an optional/nullable named column (`None` on `NULL`).
+pub def fieldOpt(name: String, vdec: ValDecoder a): RowDecoder (Option a) =
+    field(name, nullable(vdec))
+
+/// Decode a nullable named column with a default fallback when `NULL`.
+pub def fieldOr(name: String, vdec: ValDecoder a, fallback: a): RowDecoder a =
+    map((opt) -> match opt { Some(x) -> x, None -> fallback }, fieldOpt(name, vdec))
+
+/// Decode a required positional column by 0-based index.
+pub def fieldAt(idx: Int, vdec: ValDecoder a): RowDecoder a =
+    RowDecoder((r) -> {
+        let v = rowGetValAt(r, idx)?;
+        match runVal(vdec, v) {
+            Ok(x) -> Ok(x),
+            Err(e) -> {
+                let cname =
+                    if (idx >= 0 && idx < immArrayLen(r.colNames)) immArrayGet(r.colNames, idx)
+                    else "#" + intToStr(idx);
+                Err(withErrCol(e, cname))
+            },
+        }
+    })
+
+/// Decode a nullable positional column by 0-based index.
+pub def fieldAtOpt(idx: Int, vdec: ValDecoder a): RowDecoder (Option a) =
+    fieldAt(idx, nullable(vdec))
+
+/// Pipeline combinator: feed required named column `name` into constructor decoder (`succeed(Ctor) |> col("id", i64) |> col("sym", text)`).
+pub def col(name: String, vdec: ValDecoder a): RowDecoder (a -> b) -> RowDecoder b =
+    (df) -> apply(df, field(name, vdec))
+
+/// Pipeline combinator: feed optional/nullable named column `name` (`Option a`) into constructor decoder.
+pub def colOpt(name: String, vdec: ValDecoder a): RowDecoder (Option a -> b) -> RowDecoder b =
+    (df) -> apply(df, fieldOpt(name, vdec))
+
+/// Pipeline combinator: feed named column `name` with fallback default when `NULL`.
+pub def colOr(name: String, vdec: ValDecoder a, fallback: a): RowDecoder (a -> b) -> RowDecoder b =
+    (df) -> apply(df, fieldOr(name, vdec, fallback))
+
+/// Pipeline combinator: feed required 0-based positional column `idx`.
+pub def colAt(idx: Int, vdec: ValDecoder a): RowDecoder (a -> b) -> RowDecoder b =
+    (df) -> apply(df, fieldAt(idx, vdec))
+
+/// Pipeline combinator: feed optional 0-based positional column `idx`.
+pub def colAtOpt(idx: Int, vdec: ValDecoder a): RowDecoder (Option a -> b) -> RowDecoder b =
+    (df) -> apply(df, fieldAtOpt(idx, vdec))
+
+/// Pipeline combinator: inject a constant value.
+pub def hardcoded(val: a): RowDecoder (a -> b) -> RowDecoder b =
+    (df) -> apply(df, succeed(val))

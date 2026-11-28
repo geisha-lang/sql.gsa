@@ -1,0 +1,12 @@
+/// Database-agnostic SQL core abstractions (`sql` v0.1.0).
+///
+/// Submodules:
+/// - `sql.value`: `SqlVal`, `SqlBytes`, `SqlErr`, `ToSql`, `FromSql`, `ToRow`, `(:=)`, `p`
+/// - `sql.row`: `SqlRow`, `SqlRows`, `RowDecoder` (`succeed |> col |> colOpt`)
+/// - `sql.conn`: `SqlConn`, `SqlDialect`, `withTx`, `execNamed`, `queryNamed`, `insertRow`, `upsertRow`
+/// - `sql.dsl`: Parameterized pipeline `SelectQuery` / `InsertQuery` / `UpdateQuery` / `DeleteQuery`
+/// - `sql.migrate`: Versioned schema `Migration` & `migrate`
+
+pub open sql.value
+pub open sql.row
+pub open sql.conn

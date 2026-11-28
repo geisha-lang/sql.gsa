@@ -1,0 +1,103 @@
+// Portable versioned schema migration runner (`sql.migrate`) over `SqlConn`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, i64ToStr}
+use sql.value.{SqlVal, SqlErr, ErrState, sqlErr, sqlInt, sqlText}
+use sql.row.{rowAt, rowGet, i64, fieldAt, decodeRow}
+use sql.conn.{SqlConn, dbDialect, renderPlaceholder, dbExec, dbQuery, withTx, execSimple}
+
+/// Versioned schema migration unit.
+pub data Migration {
+    MkMigration {
+        version: Int,
+        name: String,
+        statements: List String,
+    },
+}
+
+/// Construct a `Migration`.
+pub def migration(version: Int, name: String, statements: List String): Migration =
+    MkMigration { version: version, name: name, statements: statements }
+
+def ensureMigrationsTable(conn): forall c. (SqlConn c) => c -> Result Void SqlErr = {
+    let _ = execSimple(
+        conn,
+        "CREATE TABLE IF NOT EXISTS _schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL)"
+    )?;
+    Ok(())
+}
+
+def currentSchemaVersion(conn): forall c. (SqlConn c) => c -> Result Int64 SqlErr = {
+    ensureMigrationsTable(conn)?;
+    let rs = dbQuery(conn, "SELECT COALESCE(MAX(version), 0) FROM _schema_migrations", Nil)?;
+    let row = rowAt(rs, 0)?;
+    decodeRow(fieldAt(0, i64), row)
+}
+
+/// Query the highest applied migration version (`0` if none applied yet).
+pub def schemaVersion(conn): forall c. (SqlConn c) => c -> Result Int64 SqlErr =
+    currentSchemaVersion(conn)
+
+def validateAscending(ms: List Migration, prev: Int): Result Void SqlErr = match ms {
+    Nil -> Ok(()),
+    Cons(m, rest) ->
+        if (m.version <= 0) {
+            Err(sqlErr(ErrState, 0, 0, "migration version must be > 0, got " + intToStr(m.version)))
+        } else if (m.version <= prev) {
+            Err(sqlErr(ErrState, 0, 0, "migrations must be strictly ascending: " + intToStr(m.version) + " after " + intToStr(prev)))
+        } else {
+            validateAscending(rest, m.version)
+        },
+}
+
+def execStmtsRec(conn, stmts: List String): forall c. (SqlConn c) => (c, List String) -> Result Void SqlErr =
+    match stmts {
+        Nil -> Ok(()),
+        Cons(s, rest) -> {
+            let _ = execSimple(conn, s)?;
+            execStmtsRec(conn, rest)
+        },
+    }
+
+/// Apply all pending migrations idempotently inside a transaction, returning the number of newly applied migrations.
+pub def migrate(conn, migrations: List Migration): forall c. (SqlConn c) => (c, List Migration) -> Result Int SqlErr = {
+    validateAscending(migrations, 0)?;
+    withTx(conn, () -> {
+        ensureMigrationsTable(conn)?;
+        let curVer = currentSchemaVersion(conn)?;
+        let applied = cellNew(0);
+        let cur = cellNew(migrations);
+        let errCell: Cell (Option SqlErr) = cellNew(None);
+        while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
+            match cellGet(cur) {
+                Cons(m, rest) -> {
+                    if (intToI64(m.version) > curVer) {
+                        match execStmtsRec(conn, m.statements) {
+                            Err(e) -> cellSet(errCell, Some(e)),
+                            Ok(_) -> {
+                                let d = dbDialect(conn);
+                                let insSql = "INSERT INTO _schema_migrations (version, name) VALUES ("
+                                    + renderPlaceholder(d, 1) + ", " + renderPlaceholder(d, 2) + ")";
+                                match dbExec(
+                                    conn,
+                                    insSql,
+                                    [sqlInt(m.version), sqlText(m.name)]
+                                ) {
+                                    Err(e2) -> cellSet(errCell, Some(e2)),
+                                    Ok(_) -> cellSet(applied, cellGet(applied) + 1),
+                                }
+                            },
+                        }
+                    } else ();
+                    cellSet(cur, rest)
+                },
+                Nil -> (),
+            }
+        };
+        match cellGet(errCell) {
+            Some(e) -> Err(e),
+            None -> Ok(cellGet(applied)),
+        }
+    })
+}

@@ -1,0 +1,379 @@
+// Database-agnostic SQL connection Concept (`SqlConn`), dialect placeholder rewriting, and transactions (`sql.conn`).
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev}
+use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
+use std.str.{intToStr}
+use std.map.{StrMap, strMapNew, strMapInsert, strMapGet}
+use sql.value.{
+    SqlVal, SqlParam, SqlErr, ErrNotFound, ErrDecode, ErrSyntax,
+    sqlErr, ToRow, toRowFields
+}
+use sql.row.{SqlRows, SqlRow, RowDecoder, rowsCount, rowAt, decodeRow, decodeRows}
+
+/// SQL dialect controlling identifier quoting and positional bind placeholder formatting.
+pub data SqlDialect : Eq {
+    DialectSqlite,
+    DialectPostgres,
+    DialectMysql,
+    DialectDuckdb,
+}
+
+pub def formatSqlDialect(d: SqlDialect): String = match d {
+    DialectSqlite -> "sqlite",
+    DialectPostgres -> "postgres",
+    DialectMysql -> "mysql",
+    DialectDuckdb -> "duckdb",
+}
+
+/// Render a positional parameter placeholder (1-based) for `dialect`.
+pub def renderPlaceholder(dialect: SqlDialect, oneBasedIdx: Int): String = match dialect {
+    DialectPostgres -> "$" + intToStr(oneBasedIdx),
+    _ -> "?",
+}
+
+/// Quote a SQL identifier safely according to `dialect`.
+pub def quoteIdent(dialect: SqlDialect, name: String): String = {
+    let q = match dialect {
+        DialectMysql -> 96,
+        _ -> 34,
+    };
+    let out = bufNew();
+    bufPushByte(out, q);
+    let n = strLen(name);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        let b = strByteAt(name, idx);
+        if (b == q) {
+            bufPushByte(out, q);
+            bufPushByte(out, q)
+        } else {
+            bufPushByte(out, b)
+        };
+        cellSet(i, idx + 1)
+    };
+    bufPushByte(out, q);
+    bufToString(out)
+}
+
+def isIdentStart(b: Int): Bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def isIdentCont(b: Int): Bool =
+    isIdentStart(b) || (b >= 48 && b <= 57)
+
+/// Rewrite portable `:name` named parameters in `sql` into backend placeholders (`?` or `$N`)
+/// while ignoring string literals (`'...'`), quoted identifiers (`"..."`, `` `...` ``), `--` comments, and Postgres `::type` casts.
+pub def bindNamedSql(
+    dialect: SqlDialect,
+    sql: String,
+    named: List SqlParam
+): Result (String, List SqlVal) SqlErr = {
+    let map: StrMap SqlVal = strMapNew();
+    let curP = cellNew(named);
+    while (match cellGet(curP) { Nil -> false, _ -> true }) {
+        match cellGet(curP) {
+            Cons(SqlParam(k, v), rest) -> {
+                strMapInsert(map, k, v);
+                cellSet(curP, rest)
+            },
+            Nil -> (),
+        }
+    };
+
+    let out = bufNew();
+    let boundRev = cellNew(Nil);
+    let paramIdx = cellNew(0);
+    let n = strLen(sql);
+    let i = cellNew(0);
+    let errCell: Cell (Option SqlErr) = cellNew(None);
+
+    while (cellGet(i) < n && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+        let idx = cellGet(i);
+        let b = strByteAt(sql, idx);
+
+        if (b == 39 || b == 34 || b == 96) {
+            // Copy quoted string/identifier verbatim (handling doubled quote escapes)
+            let q = b;
+            bufPushByte(out, q);
+            cellSet(i, idx + 1);
+            let done = cellNew(false);
+            while (cellGet(i) < n && !cellGet(done)) {
+                let j = cellGet(i);
+                let c = strByteAt(sql, j);
+                bufPushByte(out, c);
+                cellSet(i, j + 1);
+                if (c == q) {
+                    if (j + 1 < n && strByteAt(sql, j + 1) == q) {
+                        bufPushByte(out, q);
+                        cellSet(i, j + 2)
+                    } else {
+                        cellSet(done, true)
+                    }
+                } else ()
+            }
+        } else if (b == 45 && idx + 1 < n && strByteAt(sql, idx + 1) == 45) {
+            // `--` line comment
+            while (cellGet(i) < n && strByteAt(sql, cellGet(i)) != 10) {
+                let j = cellGet(i);
+                bufPushByte(out, strByteAt(sql, j));
+                cellSet(i, j + 1)
+            }
+        } else if (b == 47 && idx + 1 < n && strByteAt(sql, idx + 1) == 42) {
+            // `/* ... */` block comment
+            bufPushByte(out, 47);
+            bufPushByte(out, 42);
+            cellSet(i, idx + 2);
+            let closed = cellNew(false);
+            while (cellGet(i) < n && !cellGet(closed)) {
+                let j = cellGet(i);
+                let c = strByteAt(sql, j);
+                bufPushByte(out, c);
+                cellSet(i, j + 1);
+                if (c == 42 && j + 1 < n && strByteAt(sql, j + 1) == 47) {
+                    bufPushByte(out, 47);
+                    cellSet(i, j + 2);
+                    cellSet(closed, true)
+                } else ()
+            }
+        } else if (b == 58) {
+            // `:` - check for `::` cast vs `:name`
+            if (idx + 1 < n && strByteAt(sql, idx + 1) == 58) {
+                bufPushByte(out, 58);
+                bufPushByte(out, 58);
+                cellSet(i, idx + 2)
+            } else if (idx + 1 < n && isIdentStart(strByteAt(sql, idx + 1))) {
+                let start = idx + 1;
+                let j = cellNew(start);
+                while (cellGet(j) < n && isIdentCont(strByteAt(sql, cellGet(j)))) {
+                    cellSet(j, cellGet(j) + 1)
+                };
+                let end = cellGet(j);
+                let pname = strSlice(sql, start, end);
+                match strMapGet(map, pname) {
+                    None -> cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, "missing named SQL parameter ':" + pname + "'"))),
+                    Some(v) -> {
+                        let nextIdx = cellGet(paramIdx) + 1;
+                        cellSet(paramIdx, nextIdx);
+                        bufPushStr(out, renderPlaceholder(dialect, nextIdx));
+                        cellSet(boundRev, Cons(v, cellGet(boundRev)))
+                    },
+                };
+                cellSet(i, end)
+            } else {
+                bufPushByte(out, b);
+                cellSet(i, idx + 1)
+            }
+        } else {
+            bufPushByte(out, b);
+            cellSet(i, idx + 1)
+        }
+    };
+
+    match cellGet(errCell) {
+        Some(e) -> Err(e),
+        None -> Ok((bufToString(out), listRev(cellGet(boundRev)))),
+    }
+}
+
+/// Core database-agnostic connection Concept (single-parameter for clean static monomorphization).
+pub concept SqlConn c {
+    def dbDialect(conn: c): SqlDialect,
+    def dbExec(conn: c, sql: String, params: List SqlVal): Result Int64 SqlErr,
+    def dbQuery(conn: c, sql: String, params: List SqlVal): Result SqlRows SqlErr,
+    def dbBegin(conn: c): Result Void SqlErr,
+    def dbCommit(conn: c): Result Void SqlErr,
+    def dbRollback(conn: c): Result Void SqlErr
+}
+
+/// Execute a parameterized SQL statement returning affected row count.
+pub def execSql(conn, sql: String, params: List SqlVal): forall c. (SqlConn c) => (c, String, List SqlVal) -> Result Int64 SqlErr =
+    dbExec(conn, sql, params)
+
+/// Execute a SQL statement with zero parameters.
+pub def execSimple(conn, sql: String): forall c. (SqlConn c) => (c, String) -> Result Int64 SqlErr =
+    dbExec(conn, sql, Nil)
+
+/// Execute a parameterized query returning raw `SqlRows`.
+pub def queryRows(conn, sql: String, params: List SqlVal): forall c. (SqlConn c) => (c, String, List SqlVal) -> Result SqlRows SqlErr =
+    dbQuery(conn, sql, params)
+
+/// Execute a parameterized query and decode every row with `dec`.
+pub def queryAs(conn, sql: String, params: List SqlVal, dec: RowDecoder a): forall c a. (SqlConn c) => (c, String, List SqlVal, RowDecoder a) -> Result (List a) SqlErr = {
+    let rs = dbQuery(conn, sql, params)?;
+    decodeRows(dec, rs)
+}
+
+/// Execute a parameterized query and decode a single required row (fails with `ErrNotFound` if empty, `ErrDecode` if >1 row).
+pub def queryOne(conn, sql: String, params: List SqlVal, dec: RowDecoder a): forall c a. (SqlConn c) => (c, String, List SqlVal, RowDecoder a) -> Result a SqlErr = {
+    let rs = dbQuery(conn, sql, params)?;
+    let n = rowsCount(rs);
+    if (n == 0) Err(sqlErr(ErrNotFound, 0, 0, "queryOne returned 0 rows"))
+    else if (n > 1) Err(sqlErr(ErrDecode, 0, 0, "queryOne expected 1 row, got " + intToStr(n)))
+    else {
+        let r = rowAt(rs, 0)?;
+        decodeRow(dec, r)
+    }
+}
+
+/// Execute a parameterized query and decode 0 or 1 row (fails with `ErrDecode` if >1 row).
+pub def queryOneOpt(conn, sql: String, params: List SqlVal, dec: RowDecoder a): forall c a. (SqlConn c) => (c, String, List SqlVal, RowDecoder a) -> Result (Option a) SqlErr = {
+    let rs = dbQuery(conn, sql, params)?;
+    let n = rowsCount(rs);
+    if (n == 0) Ok(None)
+    else if (n > 1) Err(sqlErr(ErrDecode, 0, 0, "queryOneOpt expected at most 1 row, got " + intToStr(n)))
+    else {
+        let r = rowAt(rs, 0)?;
+        let item = decodeRow(dec, r)?;
+        Ok(Some(item))
+    }
+}
+
+/// Execute a SQL statement using portable `:name` parameters.
+pub def execNamed(conn, sql: String, named: List SqlParam): forall c. (SqlConn c) => (c, String, List SqlParam) -> Result Int64 SqlErr = {
+    let (rewritten, params) = bindNamedSql(dbDialect(conn), sql, named)?;
+    dbExec(conn, rewritten, params)
+}
+
+/// Execute a query using portable `:name` parameters and decode rows with `dec`.
+pub def queryNamed(conn, sql: String, named: List SqlParam, dec: RowDecoder a): forall c a. (SqlConn c) => (c, String, List SqlParam, RowDecoder a) -> Result (List a) SqlErr = {
+    let (rewritten, params) = bindNamedSql(dbDialect(conn), sql, named)?;
+    queryAs(conn, rewritten, params, dec)
+}
+
+/// Execute a query using portable `:name` parameters and decode at most one row.
+pub def queryNamedOneOpt(conn, sql: String, named: List SqlParam, dec: RowDecoder a): forall c a. (SqlConn c) => (c, String, List SqlParam, RowDecoder a) -> Result (Option a) SqlErr = {
+    let (rewritten, params) = bindNamedSql(dbDialect(conn), sql, named)?;
+    queryOneOpt(conn, rewritten, params, dec)
+}
+
+/// Run `body` inside a transaction. Commits on `Ok`, automatically rolls back on `Err`.
+pub def withTx(conn, body: () -> Result a SqlErr): forall c a. (SqlConn c) => (c, () -> Result a SqlErr) -> Result a SqlErr = {
+    dbBegin(conn)?;
+    match body() {
+        Ok(res) -> {
+            dbCommit(conn)?;
+            Ok(res)
+        },
+        Err(e) -> {
+            let _ = dbRollback(conn);
+            Err(e)
+        },
+    }
+}
+
+/// Insert a `ToRow` record into `table` using parameterized placeholders.
+pub def insertRow(conn, table: String, rec): forall c r. (SqlConn c, ToRow r) => (c, String, r) -> Result Int64 SqlErr = {
+    let fields = toRowFields(rec);
+    match fields {
+        Nil -> Err(sqlErr(ErrSyntax, 0, 0, "insertRow requires at least one field")),
+        _ -> {
+            let d = dbDialect(conn);
+            let colsBuf = bufNew();
+            let valsBuf = bufNew();
+            let paramsRev = cellNew(Nil);
+            let cur = cellNew(fields);
+            let idx = cellNew(0);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons((cname, sv), rest) -> {
+                        let i = cellGet(idx);
+                        if (i > 0) {
+                            bufPushStr(colsBuf, ", ");
+                            bufPushStr(valsBuf, ", ")
+                        } else ();
+                        bufPushStr(colsBuf, quoteIdent(d, cname));
+                        bufPushStr(valsBuf, renderPlaceholder(d, i + 1));
+                        cellSet(paramsRev, Cons(sv, cellGet(paramsRev)));
+                        cellSet(idx, i + 1);
+                        cellSet(cur, rest)
+                    },
+                    Nil -> (),
+                }
+            };
+            let sqlStr = "INSERT INTO " + quoteIdent(d, table)
+                + " (" + bufToString(colsBuf) + ") VALUES (" + bufToString(valsBuf) + ")";
+            dbExec(conn, sqlStr, listRev(cellGet(paramsRev)))
+        },
+    }
+}
+
+def strInList(xs: List String, target: String): Bool = match xs {
+    Nil -> false,
+    Cons(h, t) -> if (h == target) true else strInList(t, target),
+}
+
+/// Upsert a `ToRow` record into `table` (`ON CONFLICT (conflictCols) DO UPDATE SET ...`).
+pub def upsertRow(
+    conn,
+    table: String,
+    conflictCols: List String,
+    rec
+): forall c r. (SqlConn c, ToRow r) => (c, String, List String, r) -> Result Int64 SqlErr = {
+    let fields = toRowFields(rec);
+    match fields {
+        Nil -> Err(sqlErr(ErrSyntax, 0, 0, "upsertRow requires at least one field")),
+        _ -> {
+            let d = dbDialect(conn);
+            let colsBuf = bufNew();
+            let valsBuf = bufNew();
+            let confBuf = bufNew();
+            let updBuf = bufNew();
+            let paramsRev = cellNew(Nil);
+
+            let curC = cellNew(conflictCols);
+            let ci = cellNew(0);
+            while (match cellGet(curC) { Nil -> false, _ -> true }) {
+                match cellGet(curC) {
+                    Cons(cn, rest) -> {
+                        if (cellGet(ci) > 0) bufPushStr(confBuf, ", ") else ();
+                        bufPushStr(confBuf, quoteIdent(d, cn));
+                        cellSet(ci, cellGet(ci) + 1);
+                        cellSet(curC, rest)
+                    },
+                    Nil -> (),
+                }
+            };
+
+            let cur = cellNew(fields);
+            let idx = cellNew(0);
+            let updCnt = cellNew(0);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons((cname, sv), rest) -> {
+                        let i = cellGet(idx);
+                        if (i > 0) {
+                            bufPushStr(colsBuf, ", ");
+                            bufPushStr(valsBuf, ", ")
+                        } else ();
+                        let qcol = quoteIdent(d, cname);
+                        bufPushStr(colsBuf, qcol);
+                        bufPushStr(valsBuf, renderPlaceholder(d, i + 1));
+                        if (!strInList(conflictCols, cname)) {
+                            if (cellGet(updCnt) > 0) bufPushStr(updBuf, ", ") else ();
+                            bufPushStr(updBuf, qcol + " = excluded." + qcol);
+                            cellSet(updCnt, cellGet(updCnt) + 1)
+                        } else ();
+                        cellSet(paramsRev, Cons(sv, cellGet(paramsRev)));
+                        cellSet(idx, i + 1);
+                        cellSet(cur, rest)
+                    },
+                    Nil -> (),
+                }
+            };
+
+            let conflictClause =
+                if (cellGet(updCnt) == 0) {
+                    " ON CONFLICT (" + bufToString(confBuf) + ") DO NOTHING"
+                } else {
+                    " ON CONFLICT (" + bufToString(confBuf) + ") DO UPDATE SET " + bufToString(updBuf)
+                };
+            let sqlStr = "INSERT INTO " + quoteIdent(d, table)
+                + " (" + bufToString(colsBuf) + ") VALUES (" + bufToString(valsBuf) + ")"
+                + conflictClause;
+            dbExec(conn, sqlStr, listRev(cellGet(paramsRev)))
+        },
+    }
+}

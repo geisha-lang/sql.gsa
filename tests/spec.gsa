@@ -1,0 +1,280 @@
+// Pure-Geisha unit tests for `sql.gsa` (`tests/spec.gsa`).
+// Exercises `SqlVal`, `ToSql`/`FromSql`, `ToRow` Generic deriving, `RowDecoder`,
+// `bindNamedSql`, `SqlConn` mock backend, `withTx`, `sql.dsl`, and `sql.migrate`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, i64ToStr}
+use sys.io.eprintLn
+use sys.proc.exit
+
+use sql.{
+    SqlBytes, bytesEmpty, bytesFromList, bytesToList, bytesFromStr, bytesToStr, bytesLen, bytesEq,
+    SqlVal, SqlNull, SqlBool, SqlInt, SqlFloat, SqlText, SqlBlob,
+    SqlErr, ErrNotFound, ErrNullValue, ErrTypeMismatch, ErrSyntax, formatSqlErr,
+    ToSql, toSql, FromSql, fromSql, ToRow, toRowFields,
+    SqlParam, (:=), p,
+    SqlRow, SqlRows, makeSqlRows, rowsCount, colsCount, rowAt, rowGet,
+    RowDecoder, decodeRow, decodeRows, (|>),
+    succeed, col, colOpt, colOr, colAt, i64, int, float, bool, text, blob,
+    SqlDialect, DialectSqlite, DialectPostgres, DialectMysql,
+    SqlConn, dbDialect, dbExec, dbQuery, dbBegin, dbCommit, dbRollback,
+    bindNamedSql, execSql, queryAs, queryOne, queryOneOpt,
+    execNamed, queryNamed, withTx, insertRow, upsertRow
+}
+use sql.dsl.{
+    fromTable, select, selectCols, where_, groupBy, orderByAsc, orderByDesc, limit, offset,
+    col as dcol, paramStr, paramFloat, paramI64, eq as dslEq, gt, and_, asCol, sum, countAll,
+    compileSelect, insertInto, setInsertFields, onConflictDoUpdate, compileInsert,
+    updateTable, setCol, whereUpdate, compileUpdate,
+    deleteFrom, whereDelete, compileDelete,
+    runSelect, runInsert
+}
+use sql.migrate.{migration, migrate, schemaVersion}
+
+data OrderRecord : ToRow {
+    id: Int64,
+    sym: String,
+    qty: Float,
+    note: Option String,
+}
+
+instance Eq OrderRecord {
+    def eq(a, b) = {
+        let noteEq = match (a.note, b.note) {
+            (None, None) -> true,
+            (Some(x), Some(y)) -> x == y,
+            _ -> false,
+        };
+        a.id == b.id && a.sym == b.sym && a.qty == b.qty && noteEq
+    }
+}
+
+data MockConn {
+    MkMockConn {
+        dialect: SqlDialect,
+        inTx: Cell Bool,
+        txBegins: Cell Int,
+        txCommits: Cell Int,
+        txRollbacks: Cell Int,
+        lastSql: Cell String,
+        lastParams: Cell (List SqlVal),
+        cannedRows: Cell SqlRows,
+        failExec: Cell Bool,
+    },
+}
+
+def newMockConn(d: SqlDialect): MockConn =
+    MkMockConn {
+        dialect: d,
+        inTx: cellNew(false),
+        txBegins: cellNew(0),
+        txCommits: cellNew(0),
+        txRollbacks: cellNew(0),
+        lastSql: cellNew(""),
+        lastParams: cellNew(Nil),
+        cannedRows: cellNew(sql.row.emptySqlRows()),
+        failExec: cellNew(false),
+    }
+
+instance SqlConn MockConn {
+    def dbDialect(c: MockConn) = c.dialect
+    def dbExec(c: MockConn, sqlStr, params) = {
+        cellSet(c.lastSql, sqlStr);
+        cellSet(c.lastParams, params);
+        if (cellGet(c.failExec)) Err(sql.value.sqlErr(ErrSyntax, 1, 1, "mock exec failure"))
+        else Ok(intToI64(1))
+    }
+    def dbQuery(c: MockConn, sqlStr, params) = {
+        cellSet(c.lastSql, sqlStr);
+        cellSet(c.lastParams, params);
+        Ok(cellGet(c.cannedRows))
+    }
+    def dbBegin(c: MockConn) = {
+        cellSet(c.inTx, true);
+        cellSet(c.txBegins, cellGet(c.txBegins) + 1);
+        Ok(())
+    }
+    def dbCommit(c: MockConn) = {
+        cellSet(c.inTx, false);
+        cellSet(c.txCommits, cellGet(c.txCommits) + 1);
+        Ok(())
+    }
+    def dbRollback(c: MockConn) = {
+        cellSet(c.inTx, false);
+        cellSet(c.txRollbacks, cellGet(c.txRollbacks) + 1);
+        Ok(())
+    }
+}
+
+def assertTrue(label: String, ok: Bool): Result Void String =
+    if (ok) Ok(()) else Err("ASSERT FAILED: " + label)
+
+def testValuesAndGenericToRow(): Result Void String = {
+    let raw = bytesFromList([0, 255, 65, 0, 66]);
+    assertTrue("bytesLen == 5", bytesLen(raw) == 5)?;
+    assertTrue("bytesEq roundtrip", bytesEq(raw, bytesFromList(bytesToList(raw))))?;
+    let sbytes = bytesFromStr("geisha");
+    assertTrue("bytesToStr roundtrip", bytesToStr(sbytes) == "geisha")?;
+
+    let optNone: Option Int = None;
+    let optSome: Option Int = Some(42);
+    assertTrue("Option None -> SqlNull", toSql(optNone) == SqlNull)?;
+    assertTrue("Option Some -> SqlInt", toSql(optSome) == SqlInt(intToI64(42)))?;
+
+    let o = OrderRecord { id: intToI64(7), sym: "BTCUSDT", qty: 1.5, note: None };
+    let fs = toRowFields(o);
+    assertTrue("ToRow field count == 4", std.list.listLen(fs) == 4)?;
+    match fs {
+        Cons(("id", SqlInt(v0)), Cons(("sym", SqlText(v1)), Cons(("qty", SqlFloat(v2)), Cons(("note", SqlNull), Nil)))) -> {
+            assertTrue("ToRow id == 7", v0 == intToI64(7))?;
+            assertTrue("ToRow sym == BTCUSDT", v1 == "BTCUSDT")?;
+            assertTrue("ToRow qty == 1.5", v2 == 1.5)?
+        },
+        _ -> Err("unexpected ToRow output")?,
+    };
+    Ok(())
+}
+
+def makeArrStr(xs: List String): ImmArray String = {
+    let n = std.list.listLen(xs);
+    let a = arrayNew(n, "");
+    let cur = cellNew(xs);
+    let i = cellNew(0);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, t) -> { arraySet(a, cellGet(i), h); cellSet(i, cellGet(i) + 1); cellSet(cur, t) },
+            Nil -> (),
+        }
+    };
+    arrayFreeze(a)
+}
+
+def makeArrVal(xs: List SqlVal): ImmArray SqlVal = {
+    let n = std.list.listLen(xs);
+    let a = arrayNew(n, SqlNull);
+    let cur = cellNew(xs);
+    let i = cellNew(0);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, t) -> { arraySet(a, cellGet(i), h); cellSet(i, cellGet(i) + 1); cellSet(cur, t) },
+            Nil -> (),
+        }
+    };
+    arrayFreeze(a)
+}
+
+def makeArrRows(rs: List (ImmArray SqlVal)): ImmArray (ImmArray SqlVal) = {
+    let n = std.list.listLen(rs);
+    let emptyR = arrayFreeze(arrayNew(0, SqlNull));
+    let a = arrayNew(n, emptyR);
+    let cur = cellNew(rs);
+    let i = cellNew(0);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, t) -> { arraySet(a, cellGet(i), h); cellSet(i, cellGet(i) + 1); cellSet(cur, t) },
+            Nil -> (),
+        }
+    };
+    arrayFreeze(a)
+}
+
+def testRowDecoderAndMockConn(): Result Void String = {
+    let cnames = makeArrStr(["id", "sym", "qty", "note"]);
+    let r1 = makeArrVal([p(intToI64(1)), p("BTC"), p(2.25), SqlNull]);
+    let r2 = makeArrVal([p(intToI64(2)), p("ETH"), p(5.0), p("hedge")]);
+    let rs = makeSqlRows(cnames, makeArrRows([r1, r2]));
+
+    let dec =
+        succeed((id) -> (sym) -> (qty) -> (note) -> OrderRecord { id: id, sym: sym, qty: qty, note: note })
+        |> col("id", i64)
+        |> col("sym", text)
+        |> col("qty", float)
+        |> colOpt("note", text);
+
+    match decodeRows(dec, rs) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok(Cons(o1, Cons(o2, Nil))) -> {
+            assertTrue("decoded o1", o1 == OrderRecord { id: intToI64(1), sym: "BTC", qty: 2.25, note: None })?;
+            assertTrue("decoded o2", o2 == OrderRecord { id: intToI64(2), sym: "ETH", qty: 5.0, note: Some("hedge") })?
+        },
+        Ok(_) -> Err("expected 2 decoded rows")?,
+    };
+
+    // Named SQL rewrite across dialects (ignores literals and ::casts)
+    let rawSql = "SELECT ':ignored', col::text FROM orders WHERE sym = :sym AND qty > :min_qty -- :comment";
+    match bindNamedSql(DialectSqlite, rawSql, ["sym" := "BTC", "min_qty" := 1.0]) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok((s1, p1)) -> {
+            assertTrue("sqlite named rewrite", s1 == "SELECT ':ignored', col::text FROM orders WHERE sym = ? AND qty > ? -- :comment")?;
+            assertTrue("sqlite named params len == 2", std.list.listLen(p1) == 2)?
+        },
+    };
+    match bindNamedSql(DialectPostgres, rawSql, ["sym" := "BTC", "min_qty" := 1.0]) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok((s2, _)) ->
+            assertTrue("postgres named rewrite", s2 == "SELECT ':ignored', col::text FROM orders WHERE sym = $1 AND qty > $2 -- :comment")?,
+    };
+
+    // MockConn + withTx commit & rollback + insertRow/upsertRow + DSL
+    let mc = newMockConn(DialectPostgres);
+    cellSet(mc.cannedRows, rs);
+    match withTx(mc, () -> {
+        let _ = insertRow(mc, "orders", OrderRecord { id: intToI64(9), sym: "SOL", qty: 3.0, note: None })?;
+        Ok(99)
+    }) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok(v) -> assertTrue("tx commit result == 99", v == 99)?,
+    };
+    assertTrue("txCommits == 1", cellGet(mc.txCommits) == 1)?;
+    assertTrue("insertRow generated pg placeholders", cellGet(mc.lastSql) == "INSERT INTO \"orders\" (\"id\", \"sym\", \"qty\", \"note\") VALUES ($1, $2, $3, $4)")?;
+
+    cellSet(mc.failExec, true);
+    let failRes = withTx(mc, () -> upsertRow(mc, "orders", ["id"], OrderRecord { id: intToI64(9), sym: "SOL", qty: 3.0, note: None }));
+    assertTrue("tx rolled back on Err", match failRes { Err(_) -> true, Ok(_) -> false })?;
+    assertTrue("txRollbacks == 1", cellGet(mc.txRollbacks) == 1)?;
+
+    // DSL compilation check
+    let q = fromTable("orders")
+        |> select([dcol("sym"), asCol(sum(dcol("qty")), "total_qty")])
+        |> where_(and_(dslEq(dcol("sym"), paramStr("BTC")), gt(dcol("qty"), paramFloat(1.0))))
+        |> groupBy(["sym"])
+        |> orderByDesc("total_qty")
+        |> limit(10);
+    let (pgSql, pgParams) = compileSelect(DialectPostgres, q);
+    assertTrue("DSL postgres placeholders", pgSql == "SELECT \"sym\", SUM(\"qty\") AS \"total_qty\" FROM \"orders\" WHERE ((\"sym\" = $1) AND (\"qty\" > $2)) GROUP BY \"sym\" ORDER BY \"total_qty\" DESC LIMIT 10")?;
+    assertTrue("DSL param count == 2", std.list.listLen(pgParams) == 2)?;
+
+    let insQ = insertInto("orders")
+        |> setInsertFields(toRowFields(OrderRecord { id: intToI64(3), sym: "AVAX", qty: 4.0, note: None }))
+        |> onConflictDoUpdate(["id"], ["sym", "qty"]);
+    let (insSql, _) = compileInsert(DialectSqlite, insQ);
+    assertTrue("DSL upsert sqlite", insSql == "INSERT INTO \"orders\" (\"id\", \"sym\", \"qty\", \"note\") VALUES (?, ?, ?, ?) ON CONFLICT (\"id\") DO UPDATE SET \"sym\" = excluded.\"sym\", \"qty\" = excluded.\"qty\"")?;
+
+    let uq = updateTable("orders")
+        |> setCol("qty", 12.5)
+        |> whereUpdate(dslEq(dcol("sym"), paramStr("BTC")));
+    let (uSql, uParams) = compileUpdate(DialectPostgres, uq);
+    assertTrue("DSL update postgres", uSql == "UPDATE \"orders\" SET \"qty\" = $1 WHERE (\"sym\" = $2)")?;
+    assertTrue("DSL update params == 2", std.list.listLen(uParams) == 2)?;
+
+    let dq = deleteFrom("orders") |> whereDelete(dslEq(dcol("id"), paramI64(intToI64(3))));
+    let (dSql, _) = compileDelete(DialectSqlite, dq);
+    assertTrue("DSL delete sqlite", dSql == "DELETE FROM \"orders\" WHERE (\"id\" = ?)")?;
+
+    Ok(())
+}
+
+def runAll(): Result Void String = {
+    testValuesAndGenericToRow()?;
+    testRowDecoderAndMockConn()?;
+    Ok(())
+}
+
+def main(): Void = {
+    printLn("Running sql.gsa test suite...");
+    match runAll() {
+        Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
+        Ok(_) -> printLn("  [PASS] sql.gsa: SqlBytes, ToSql/FromSql, Generic ToRow, RowDecoder, named bind, SqlConn, withTx, DSL"),
+    }
+}

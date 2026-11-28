@@ -1,0 +1,470 @@
+// Unified SQL values, errors, binary bytes, parameter bindings, and `ToSql`/`FromSql`/`ToRow` concepts (`sql.value`).
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend}
+use std.str.{intToStr, i64ToStr, floatToStr, boolToStr}
+use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
+use std.generic
+
+/// Immutable binary byte buffer for SQL `BLOB` values (`Send`-safe and portable across all Geisha targets).
+pub data SqlBytes {
+    MkSqlBytes(ImmArray Int),
+}
+
+/// Empty `SqlBytes`.
+pub def bytesEmpty(): SqlBytes = MkSqlBytes(arrayFreeze(arrayNew(0, 0)))
+
+/// Construct `SqlBytes` from a list of byte values (`0..255`).
+pub def bytesFromList(xs: List Int): SqlBytes = {
+    let n = std.list.listLen(xs);
+    let arr = arrayNew(n, 0);
+    let cur = cellNew(xs);
+    let i = cellNew(0);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(b, rest) -> {
+                let idx = cellGet(i);
+                arraySet(arr, idx, b & 255);
+                cellSet(i, idx + 1);
+                cellSet(cur, rest)
+            },
+            Nil -> (),
+        }
+    };
+    MkSqlBytes(arrayFreeze(arr))
+}
+
+/// Convert `SqlBytes` to a list of byte ints (`0..255`).
+pub def bytesToList(bs: SqlBytes): List Int = match bs {
+    MkSqlBytes(ia) -> {
+        let n = immArrayLen(ia);
+        let acc = cellNew(Nil);
+        let i = cellNew(n - 1);
+        while (cellGet(i) >= 0) {
+            let idx = cellGet(i);
+            cellSet(acc, Cons(immArrayGet(ia, idx), cellGet(acc)));
+            cellSet(i, idx - 1)
+        };
+        cellGet(acc)
+    },
+}
+
+/// Construct `SqlBytes` from the raw UTF-8/byte contents of a `String`.
+pub def bytesFromStr(s: String): SqlBytes = {
+    let n = strLen(s);
+    let arr = arrayNew(n, 0);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        arraySet(arr, idx, strByteAt(s, idx) & 255);
+        cellSet(i, idx + 1)
+    };
+    MkSqlBytes(arrayFreeze(arr))
+}
+
+/// Decode `SqlBytes` into a `String` (stopping only if caller treats it as text; copies exact byte length).
+pub def bytesToStr(bs: SqlBytes): String = match bs {
+    MkSqlBytes(ia) -> {
+        let n = immArrayLen(ia);
+        let out = bufNew();
+        let i = cellNew(0);
+        while (cellGet(i) < n) {
+            let idx = cellGet(i);
+            bufPushByte(out, immArrayGet(ia, idx) & 255);
+            cellSet(i, idx + 1)
+        };
+        bufToString(out)
+    },
+}
+
+/// Construct `SqlBytes` by copying `len` bytes from a raw C pointer (`native`/`wasm32`).
+pub def bytesFromPtr(p: Ptr, len: Int): SqlBytes =
+    if (len <= 0 || ptrIsNull(p)) bytesEmpty()
+    else {
+        let arr = arrayNew(len, 0);
+        let i = cellNew(0);
+        while (cellGet(i) < len) {
+            let idx = cellGet(i);
+            arraySet(arr, idx, ptrByteAt(p, idx) & 255);
+            cellSet(i, idx + 1)
+        };
+        MkSqlBytes(arrayFreeze(arr))
+    }
+
+/// Copy `SqlBytes` into a fresh GC-managed raw byte buffer (`Ptr`, `len` bytes). Returns `ptrNull` when empty.
+pub def bytesToPtr(bs: SqlBytes): (Ptr, Int) = match bs {
+    MkSqlBytes(ia) -> {
+        let n = immArrayLen(ia);
+        if (n <= 0) (ptrNull(), 0)
+        else {
+            let buf = ptrAllocBytes(n);
+            let i = cellNew(0);
+            while (cellGet(i) < n) {
+                let idx = cellGet(i);
+                ptrSetByte(buf, idx, immArrayGet(ia, idx) & 255);
+                cellSet(i, idx + 1)
+            };
+            (buf, n)
+        }
+    },
+}
+
+/// Number of bytes in `SqlBytes`.
+pub def bytesLen(bs: SqlBytes): Int = match bs {
+    MkSqlBytes(ia) -> immArrayLen(ia),
+}
+
+/// Read byte at `idx` (`0..255`).
+pub def bytesAt(bs: SqlBytes, idx: Int): Int = match bs {
+    MkSqlBytes(ia) -> immArrayGet(ia, idx),
+}
+
+/// Byte-wise equality for `SqlBytes`.
+pub def bytesEq(a: SqlBytes, b: SqlBytes): Bool = match (a, b) {
+    (MkSqlBytes(ia), MkSqlBytes(ib)) -> {
+        let n = immArrayLen(ia);
+        if (n != immArrayLen(ib)) false
+        else {
+            let i = cellNew(0);
+            let same = cellNew(true);
+            while (cellGet(i) < n && cellGet(same)) {
+                let idx = cellGet(i);
+                if (immArrayGet(ia, idx) != immArrayGet(ib, idx)) cellSet(same, false) else ();
+                cellSet(i, idx + 1)
+            };
+            cellGet(same)
+        }
+    },
+}
+
+pub instance Eq SqlBytes {
+    def eq(a, b) = bytesEq(a, b)
+}
+
+/// Human-readable representation of `SqlBytes`.
+pub def formatSqlBytes(bs: SqlBytes): String =
+    "<Blob:" + intToStr(bytesLen(bs)) + "B>"
+
+/// Dynamic SQL value across database backends.
+pub data SqlVal {
+    SqlNull,
+    SqlBool(Bool),
+    SqlInt(Int64),
+    SqlFloat(Float),
+    SqlText(String),
+    SqlBlob(SqlBytes),
+}
+
+pub instance Eq SqlVal {
+    def eq(a, b) = match (a, b) {
+        (SqlNull, SqlNull) -> true,
+        (SqlBool(x), SqlBool(y)) -> x == y,
+        (SqlInt(x), SqlInt(y)) -> x == y,
+        (SqlFloat(x), SqlFloat(y)) -> x == y,
+        (SqlText(x), SqlText(y)) -> x == y,
+        (SqlBlob(x), SqlBlob(y)) -> bytesEq(x, y),
+        _ -> false,
+    }
+}
+
+/// Format a `SqlVal` as a human-readable string.
+pub def formatSqlVal(v: SqlVal): String = match v {
+    SqlNull -> "NULL",
+    SqlBool(b) -> boolToStr(b),
+    SqlInt(n) -> i64ToStr(n),
+    SqlFloat(x) -> floatToStr(x),
+    SqlText(s) -> s,
+    SqlBlob(bs) -> formatSqlBytes(bs),
+}
+
+/// Construct `SqlNull`.
+pub def sqlNull(): SqlVal = SqlNull
+
+/// Construct `SqlBool`.
+pub def sqlBool(b: Bool): SqlVal = SqlBool(b)
+
+/// Construct `SqlInt` from a 32-bit `Int`.
+pub def sqlInt(n: Int): SqlVal = SqlInt(intToI64(n))
+
+/// Construct `SqlInt` from a 64-bit `Int64`.
+pub def sqlI64(n: Int64): SqlVal = SqlInt(n)
+
+/// Construct `SqlFloat`.
+pub def sqlFloat(x: Float): SqlVal = SqlFloat(x)
+
+/// Construct `SqlText`.
+pub def sqlText(s: String): SqlVal = SqlText(s)
+
+/// Construct `SqlBlob`.
+pub def sqlBlob(bs: SqlBytes): SqlVal = SqlBlob(bs)
+
+/// Human-readable variant name for diagnostics.
+pub def sqlValTypeName(v: SqlVal): String = match v {
+    SqlNull -> "NULL",
+    SqlBool(_) -> "BOOL",
+    SqlInt(_) -> "INT",
+    SqlFloat(_) -> "FLOAT",
+    SqlText(_) -> "TEXT",
+    SqlBlob(_) -> "BLOB",
+}
+
+/// Portable SQL error category.
+pub data SqlErrKind : Eq {
+    ErrConnect,
+    ErrSyntax,
+    ErrConstraint,
+    ErrBusy,
+    ErrNotFound,
+    ErrTypeMismatch,
+    ErrNullValue,
+    ErrDecode,
+    ErrState,
+    ErrInternal,
+}
+
+/// Format `SqlErrKind` as a short tag string.
+pub def formatSqlErrKind(k: SqlErrKind): String = match k {
+    ErrConnect -> "connect",
+    ErrSyntax -> "syntax",
+    ErrConstraint -> "constraint",
+    ErrBusy -> "busy",
+    ErrNotFound -> "not_found",
+    ErrTypeMismatch -> "type_mismatch",
+    ErrNullValue -> "null_value",
+    ErrDecode -> "decode",
+    ErrState -> "state",
+    ErrInternal -> "internal",
+}
+
+/// Structured SQL error carrying error category, backend code, extended code, message, and optional column name.
+pub data SqlErr {
+    MkSqlErr {
+        kind: SqlErrKind,
+        code: Int,
+        extCode: Int,
+        message: String,
+        column: Option String,
+    },
+}
+
+pub instance Eq SqlErr {
+    def eq(a, b) = {
+        let colEq = match (a.column, b.column) {
+            (None, None) -> true,
+            (Some(x), Some(y)) -> x == y,
+            _ -> false,
+        };
+        a.kind == b.kind && a.code == b.code && a.extCode == b.extCode && a.message == b.message && colEq
+    }
+}
+
+/// Construct a `SqlErr` without a column context.
+pub def sqlErr(kind: SqlErrKind, code: Int, extCode: Int, message: String): SqlErr =
+    MkSqlErr { kind: kind, code: code, extCode: extCode, message: message, column: None }
+
+/// Construct a column-scoped decode `SqlErr`.
+pub def sqlDecodeErr(kind: SqlErrKind, colName: String, message: String): SqlErr =
+    MkSqlErr { kind: kind, code: 0, extCode: 0, message: message, column: Some(colName) }
+
+/// Attach a column name to an existing `SqlErr`.
+pub def withErrCol(e: SqlErr, colName: String): SqlErr =
+    MkSqlErr { kind: e.kind, code: e.code, extCode: e.extCode, message: e.message, column: Some(colName) }
+
+/// Format a `SqlErr` concisely for logs or user output.
+pub def formatSqlErr(e: SqlErr): String = {
+    let colPrefix = match e.column {
+        Some(c) -> " [col=" + c + "]",
+        None -> "",
+    };
+    let codeSuffix = if (e.code != 0) " (code " + intToStr(e.code) + ")" else "";
+    "sql[" + formatSqlErrKind(e.kind) + "]" + colPrefix + ": " + e.message + codeSuffix
+}
+
+/// Typeclass for converting Geisha values into parameterized `SqlVal`s.
+pub concept ToSql a {
+    def toSql(x: a): SqlVal
+}
+
+pub instance ToSql SqlVal {
+    def toSql(v) = v
+}
+
+pub instance ToSql Bool {
+    def toSql(b) = SqlBool(b)
+}
+
+pub instance ToSql Int {
+    def toSql(n) = SqlInt(intToI64(n))
+}
+
+pub instance ToSql Int64 {
+    def toSql(n) = SqlInt(n)
+}
+
+pub instance ToSql Float {
+    def toSql(x) = SqlFloat(x)
+}
+
+pub instance ToSql String {
+    def toSql(s) = SqlText(s)
+}
+
+pub instance ToSql SqlBytes {
+    def toSql(bs) = SqlBlob(bs)
+}
+
+pub instance (ToSql a) => ToSql (Option a) {
+    def toSql(opt) = match opt {
+        Some(v) -> toSql(v),
+        None -> SqlNull,
+    }
+}
+
+/// Typeclass for decoding a `SqlVal` into a typed Geisha value.
+pub concept FromSql a {
+    def fromSql(v: SqlVal): Result a SqlErr
+}
+
+pub instance FromSql SqlVal {
+    def fromSql(v) = Ok(v)
+}
+
+pub instance FromSql Bool {
+    def fromSql(v) = match v {
+        SqlBool(b) -> Ok(b),
+        SqlInt(n) -> Ok(n != intToI64(0)),
+        SqlNull -> Err(sqlErr(ErrNullValue, 0, 0, "expected Bool, got NULL")),
+        _ -> Err(sqlErr(ErrTypeMismatch, 0, 0, "expected Bool, got " + sqlValTypeName(v))),
+    }
+}
+
+pub instance FromSql Int64 {
+    def fromSql(v) = match v {
+        SqlInt(n) -> Ok(n),
+        SqlBool(b) -> Ok(if (b) intToI64(1) else intToI64(0)),
+        SqlNull -> Err(sqlErr(ErrNullValue, 0, 0, "expected Int64, got NULL")),
+        _ -> Err(sqlErr(ErrTypeMismatch, 0, 0, "expected Int64, got " + sqlValTypeName(v))),
+    }
+}
+
+pub instance FromSql Int {
+    def fromSql(v) = match v {
+        SqlInt(n) ->
+            if (n < intToI64(-2147483648) || n > intToI64(2147483647)) {
+                Err(sqlErr(ErrTypeMismatch, 0, 0, "Int64 value " + i64ToStr(n) + " overflows 32-bit Int"))
+            } else {
+                Ok(i64ToInt(n))
+            },
+        SqlBool(b) -> Ok(if (b) 1 else 0),
+        SqlNull -> Err(sqlErr(ErrNullValue, 0, 0, "expected Int, got NULL")),
+        _ -> Err(sqlErr(ErrTypeMismatch, 0, 0, "expected Int, got " + sqlValTypeName(v))),
+    }
+}
+
+pub instance FromSql Float {
+    def fromSql(v) = match v {
+        SqlFloat(x) -> Ok(x),
+        SqlInt(n) -> Ok(intToFloat(i64ToInt(n))),
+        SqlNull -> Err(sqlErr(ErrNullValue, 0, 0, "expected Float, got NULL")),
+        _ -> Err(sqlErr(ErrTypeMismatch, 0, 0, "expected Float, got " + sqlValTypeName(v))),
+    }
+}
+
+pub instance FromSql String {
+    def fromSql(v) = match v {
+        SqlText(s) -> Ok(s),
+        SqlNull -> Err(sqlErr(ErrNullValue, 0, 0, "expected String, got NULL")),
+        _ -> Err(sqlErr(ErrTypeMismatch, 0, 0, "expected String, got " + sqlValTypeName(v))),
+    }
+}
+
+pub instance FromSql SqlBytes {
+    def fromSql(v) = match v {
+        SqlBlob(bs) -> Ok(bs),
+        SqlNull -> Err(sqlErr(ErrNullValue, 0, 0, "expected SqlBytes, got NULL")),
+        _ -> Err(sqlErr(ErrTypeMismatch, 0, 0, "expected SqlBytes, got " + sqlValTypeName(v))),
+    }
+}
+
+pub instance (FromSql a) => FromSql (Option a) {
+    def fromSql(v) = match v {
+        SqlNull -> Ok(None),
+        _ -> {
+            let x = fromSql(v)?;
+            Ok(Some(x))
+        },
+    }
+}
+
+/// Named SQL bind parameter (`"sym" := "BTC"`).
+pub data SqlParam : Eq {
+    SqlParam(String, SqlVal),
+}
+
+/// Bind a named parameter using any `ToSql` value: `"sym" := "BTC"`.
+pub def (:=)(name, val): forall a. (ToSql a) => (String, a) -> SqlParam =
+    SqlParam(name, toSql(val))
+
+/// Convert any `ToSql` value to `SqlVal` concisely for positional parameter lists: `[p("BTC"), p(42)]`.
+pub def p(val): forall a. (ToSql a) => a -> SqlVal =
+    toSql(val)
+
+/// Zero-boilerplate `Generic`-derivable record serialization to `(columnName, SqlVal)` pairs.
+/// Define a record with `pub data Order : ToRow { id: Int64, sym: String, fillPx: Option Float }`.
+pub concept ToRow a {
+    def toRowFields(x: a): List (String, SqlVal)
+}
+
+pub instance ToRow Unit {
+    def toRowFields(_) = Nil
+}
+
+pub instance (ToRow a) => ToRow (Named a) {
+    def toRowFields(x) = match x {
+        Named(fieldName, inner) -> match toRowFields(inner) {
+            Cons((subName, sv), Nil) ->
+                if (subName == "") [(fieldName, sv)]
+                else [(subName, sv)],
+            nested -> nested,
+        },
+    }
+}
+
+pub instance (ToRow a, ToRow b) => ToRow (Prod a b) {
+    def toRowFields(x) = match x {
+        Prod(a, b) -> listAppend(toRowFields(a), toRowFields(b)),
+    }
+}
+
+pub instance ToRow Bool {
+    def toRowFields(v) = [("", toSql(v))]
+}
+
+pub instance ToRow Int {
+    def toRowFields(v) = [("", toSql(v))]
+}
+
+pub instance ToRow Int64 {
+    def toRowFields(v) = [("", toSql(v))]
+}
+
+pub instance ToRow Float {
+    def toRowFields(v) = [("", toSql(v))]
+}
+
+pub instance ToRow String {
+    def toRowFields(v) = [("", toSql(v))]
+}
+
+pub instance ToRow SqlBytes {
+    def toRowFields(v) = [("", toSql(v))]
+}
+
+pub instance ToRow SqlVal {
+    def toRowFields(v) = [("", v)]
+}
+
+pub instance (ToSql a) => ToRow (Option a) {
+    def toRowFields(v) = [("", toSql(v))]
+}
