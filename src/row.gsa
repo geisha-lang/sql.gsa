@@ -30,12 +30,58 @@ pub data SqlRows {
     },
 }
 
+verified def iaStrLen(arr: ImmArray String): Int
+    ensures r -> r >= 0
+= immArrayLen(arr)
+
+verified def iaRowsLen(arr: ImmArray (ImmArray SqlVal)): Int
+    ensures r -> r >= 0
+= immArrayLen(arr)
+
+verified def iaValLen(arr: ImmArray SqlVal): Int
+    ensures r -> r >= 0
+= immArrayLen(arr)
+
+verified def iaGetStrOr(arr: ImmArray String, idx: Int, fallback: String): String =
+    if (idx < 0 || idx >= immArrayLen(arr)) fallback else immArrayGet(arr, idx)
+
+verified def iaGetValOpt(arr: ImmArray SqlVal, idx: Int): Option SqlVal =
+    if (idx < 0 || idx >= immArrayLen(arr)) None else Some(immArrayGet(arr, idx))
+
+verified def iaGetRowOpt(arr: ImmArray (ImmArray SqlVal), idx: Int): Option (ImmArray SqlVal) =
+    if (idx < 0 || idx >= immArrayLen(arr)) None else Some(immArrayGet(arr, idx))
+
+verified def iaRowsToList(
+    colNames: ImmArray String,
+    colIndex: StrMap Int,
+    rows: ImmArray (ImmArray SqlVal)
+): List SqlRow = {
+    let n = immArrayLen(rows);
+    let acc = cellNew(Nil);
+    let i = cellNew(n - 1);
+    while (cellGet(i) >= 0)
+        invariant cellGet(i) < n
+    {
+        let idx = cellGet(i);
+        let r = MkSqlRow {
+            colNames: colNames,
+            colIndex: colIndex,
+            values: immArrayGet(rows, idx),
+        };
+        cellSet(acc, Cons(r, cellGet(acc)));
+        cellSet(i, idx - 1)
+    };
+    cellGet(acc)
+}
+
 /// Build a column-name index map from column names (first occurrence wins on duplicate names).
-pub def buildColIndex(names: ImmArray String): StrMap Int = {
+pub verified def buildColIndex(names: ImmArray String): StrMap Int = {
     let m: StrMap Int = strMapNew();
     let n = immArrayLen(names);
     let i = cellNew(0);
-    while (cellGet(i) < n) {
+    while (cellGet(i) < n)
+        invariant cellGet(i) >= 0 && cellGet(i) <= n
+    {
         let idx = cellGet(i);
         let cname = immArrayGet(names, idx);
         if (!strMapContains(m, cname)) strMapInsert(m, cname, idx) else ();
@@ -45,7 +91,7 @@ pub def buildColIndex(names: ImmArray String): StrMap Int = {
 }
 
 /// Construct `SqlRows` from column names and row arrays.
-pub def makeSqlRows(colNames: ImmArray String, rows: ImmArray (ImmArray SqlVal)): SqlRows =
+pub verified def makeSqlRows(colNames: ImmArray String, rows: ImmArray (ImmArray SqlVal)): SqlRows =
     MkSqlRows {
         colNames: colNames,
         colIndex: buildColIndex(colNames),
@@ -53,68 +99,58 @@ pub def makeSqlRows(colNames: ImmArray String, rows: ImmArray (ImmArray SqlVal))
     }
 
 /// Empty `SqlRows`.
-pub def emptySqlRows(): SqlRows =
+pub verified def emptySqlRows(): SqlRows =
     makeSqlRows(arrayFreeze(arrayNew(0, "")), arrayFreeze(arrayNew(0, arrayFreeze(arrayNew(0, SqlNull)))))
 
 /// Number of rows in `SqlRows`.
-pub def rowsCount(rs: SqlRows): Int = immArrayLen(rs.rows)
+pub verified def rowsCount(rs: SqlRows): Int
+    ensures r -> r >= 0
+= iaRowsLen(rs.rows)
 
 /// Number of columns in `SqlRows`.
-pub def colsCount(rs: SqlRows): Int = immArrayLen(rs.colNames)
+pub verified def colsCount(rs: SqlRows): Int
+    ensures r -> r >= 0
+= iaStrLen(rs.colNames)
 
-/// Column name at `colIdx`.
-pub def colNameAt(rs: SqlRows, colIdx: Int): String = immArrayGet(rs.colNames, colIdx)
+/// Column name at `colIdx` (or `""` if out of bounds).
+pub verified def colNameAt(rs: SqlRows, colIdx: Int): String = iaGetStrOr(rs.colNames, colIdx, "")
 
 /// Extract row `rowIdx` as a `SqlRow`.
-pub def rowAt(rs: SqlRows, rowIdx: Int): Result SqlRow SqlErr =
-    if (rowIdx < 0 || rowIdx >= immArrayLen(rs.rows)) {
-        Err(sqlErr(ErrNotFound, 0, 0, "row index " + intToStr(rowIdx) + " out of bounds"))
-    } else {
-        Ok(MkSqlRow {
+pub verified def rowAt(rs: SqlRows, rowIdx: Int): Result SqlRow SqlErr =
+    match iaGetRowOpt(rs.rows, rowIdx) {
+        None -> Err(sqlErr(ErrNotFound, 0, 0, "row index " + intToStr(rowIdx) + " out of bounds")),
+        Some(vals) -> Ok(MkSqlRow {
             colNames: rs.colNames,
             colIndex: rs.colIndex,
-            values: immArrayGet(rs.rows, rowIdx),
-        })
+            values: vals,
+        }),
     }
 
 /// Convert `SqlRows` into a `List SqlRow`.
-pub def rowsToList(rs: SqlRows): List SqlRow = {
-    let n = immArrayLen(rs.rows);
-    let acc = cellNew(Nil);
-    let i = cellNew(n - 1);
-    while (cellGet(i) >= 0) {
-        let idx = cellGet(i);
-        let r = MkSqlRow {
-            colNames: rs.colNames,
-            colIndex: rs.colIndex,
-            values: immArrayGet(rs.rows, idx),
-        };
-        cellSet(acc, Cons(r, cellGet(acc)));
-        cellSet(i, idx - 1)
-    };
-    cellGet(acc)
-}
+pub verified def rowsToList(rs: SqlRows): List SqlRow =
+    iaRowsToList(rs.colNames, rs.colIndex, rs.rows)
 
 /// Number of columns in a `SqlRow`.
-pub def rowColCount(row: SqlRow): Int = immArrayLen(row.values)
+pub verified def rowColCount(row: SqlRow): Int
+    ensures r -> r >= 0
+= iaValLen(row.values)
 
 /// Get raw `SqlVal` by column index.
-pub def rowGetValAt(row: SqlRow, idx: Int): Result SqlVal SqlErr =
-    if (idx < 0 || idx >= immArrayLen(row.values)) {
-        Err(sqlErr(ErrNotFound, 0, 0, "column index " + intToStr(idx) + " out of bounds"))
-    } else {
-        Ok(immArrayGet(row.values, idx))
+pub verified def rowGetValAt(row: SqlRow, idx: Int): Result SqlVal SqlErr =
+    match iaGetValOpt(row.values, idx) {
+        None -> Err(sqlErr(ErrNotFound, 0, 0, "column index " + intToStr(idx) + " out of bounds")),
+        Some(v) -> Ok(v),
     }
 
 /// Get raw `SqlVal` by column name.
-pub def rowGetVal(row: SqlRow, name: String): Result SqlVal SqlErr =
+pub verified def rowGetVal(row: SqlRow, name: String): Result SqlVal SqlErr =
     match strMapGet(row.colIndex, name) {
         None -> Err(sqlDecodeErr(ErrNotFound, name, "column '" + name + "' not found")),
         Some(idx) -> rowGetValAt(row, idx),
     }
 
 /// Get typed value by column name using `FromSql`.
-pub def rowGet(row: SqlRow, name: String): forall a. (FromSql a) => (SqlRow, String) -> Result a SqlErr = {
+pub verified def rowGet(row: SqlRow, name: String): forall a. (FromSql a) => (SqlRow, String) -> Result a SqlErr = {
     let v = rowGetVal(row, name)?;
     match fromSql(v) {
         Ok(x) -> Ok(x),
@@ -123,14 +159,12 @@ pub def rowGet(row: SqlRow, name: String): forall a. (FromSql a) => (SqlRow, Str
 }
 
 /// Get typed value by column index using `FromSql`.
-pub def rowGetAt(row: SqlRow, idx: Int): forall a. (FromSql a) => (SqlRow, Int) -> Result a SqlErr = {
+pub verified def rowGetAt(row: SqlRow, idx: Int): forall a. (FromSql a) => (SqlRow, Int) -> Result a SqlErr = {
     let v = rowGetValAt(row, idx)?;
     match fromSql(v) {
         Ok(x) -> Ok(x),
         Err(e) -> {
-            let cname =
-                if (idx >= 0 && idx < immArrayLen(row.colNames)) immArrayGet(row.colNames, idx)
-                else "#" + intToStr(idx);
+            let cname = iaGetStrOr(row.colNames, idx, "#" + intToStr(idx));
             Err(withErrCol(e, cname))
         },
     }
@@ -144,12 +178,12 @@ pub data ValDecoder a {
 }
 
 /// Run a `ValDecoder` on a `SqlVal`.
-pub def runVal(dec: ValDecoder a, v: SqlVal): Result a SqlErr = match dec {
+pub verified def runVal(dec: ValDecoder a, v: SqlVal): Result a SqlErr = match dec {
     ValDecoder(f) -> f(v),
 }
 
 /// Generic `ValDecoder` backed by any `FromSql` instance.
-pub def fromSqlVal(): forall a. (FromSql a) => () -> ValDecoder a =
+pub verified def fromSqlVal(): forall a. (FromSql a) => () -> ValDecoder a =
     ValDecoder((v) -> fromSql(v))
 
 /// Decode raw `SqlVal`.
@@ -174,7 +208,7 @@ pub def text: ValDecoder String = ValDecoder((v) -> fromSql(v))
 pub def blob: ValDecoder SqlBytes = ValDecoder((v) -> fromSql(v))
 
 /// Wrap any `ValDecoder` as nullable (`SqlNull` -> `None`).
-pub def nullable(inner: ValDecoder a): ValDecoder (Option a) =
+pub verified def nullable(inner: ValDecoder a): ValDecoder (Option a) =
     ValDecoder((v) -> match v {
         SqlNull -> Ok(None),
         _ -> {
@@ -189,26 +223,36 @@ pub data RowDecoder a {
 }
 
 /// Decode one `SqlRow` using a `RowDecoder`.
-pub def decodeRow(dec: RowDecoder a, row: SqlRow): Result a SqlErr = match dec {
+pub verified def decodeRow(dec: RowDecoder a, row: SqlRow): Result a SqlErr = match dec {
     RowDecoder(f) -> f(row),
 }
 
-/// Decode all rows in `SqlRows` into a `List a`, stopping at the first error.
-pub def decodeRows(dec: RowDecoder a, rs: SqlRows): Result (List a) SqlErr = {
-    let n = immArrayLen(rs.rows);
+verified def iaDecodeRows(
+    dec: RowDecoder a,
+    colNames: ImmArray String,
+    colIndex: StrMap Int,
+    rows: ImmArray (ImmArray SqlVal)
+): Result (List a) SqlErr = {
+    let n = immArrayLen(rows);
     let i = cellNew(0);
     let acc = cellNew(Nil);
+    let hasErr = cellNew(false);
     let errOpt: Cell (Option SqlErr) = cellNew(None);
-    while (cellGet(i) < n && match cellGet(errOpt) { None -> true, Some(_) -> false }) {
+    while (cellGet(i) < n && !cellGet(hasErr))
+        invariant cellGet(i) >= 0 && cellGet(i) <= n
+    {
         let idx = cellGet(i);
         let r = MkSqlRow {
-            colNames: rs.colNames,
-            colIndex: rs.colIndex,
-            values: immArrayGet(rs.rows, idx),
+            colNames: colNames,
+            colIndex: colIndex,
+            values: immArrayGet(rows, idx),
         };
         match decodeRow(dec, r) {
             Ok(item) -> cellSet(acc, Cons(item, cellGet(acc))),
-            Err(e) -> cellSet(errOpt, Some(e)),
+            Err(e) -> {
+                cellSet(hasErr, true);
+                cellSet(errOpt, Some(e))
+            },
         };
         cellSet(i, idx + 1)
     };
@@ -218,26 +262,30 @@ pub def decodeRows(dec: RowDecoder a, rs: SqlRows): Result (List a) SqlErr = {
     }
 }
 
+/// Decode all rows in `SqlRows` into a `List a`, stopping at the first error.
+pub verified def decodeRows(dec: RowDecoder a, rs: SqlRows): Result (List a) SqlErr =
+    iaDecodeRows(dec, rs.colNames, rs.colIndex, rs.rows)
+
 /// Left-to-right pipeline operator for `RowDecoder` chains.
-pub def (|>)(x: a, f: a -> b): b = f(x)
+pub verified def (|>)(x: a, f: a -> b): b = f(x)
 
 /// Decoder that always succeeds with `x`.
-pub def succeed(x: a): RowDecoder a =
+pub verified def succeed(x: a): RowDecoder a =
     RowDecoder((_) -> Ok(x))
 
 /// Decoder that always fails with `msg`.
-pub def fail(msg: String): RowDecoder a =
+pub verified def fail(msg: String): RowDecoder a =
     RowDecoder((_) -> Err(sqlErr(ErrDecode, 0, 0, msg)))
 
 /// Functor map over `RowDecoder`.
-pub def map(f: a -> b, dec: RowDecoder a): RowDecoder b =
+pub verified def map(f: a -> b, dec: RowDecoder a): RowDecoder b =
     RowDecoder((r) -> match decodeRow(dec, r) {
         Ok(a) -> Ok(f(a)),
         Err(e) -> Err(e),
     })
 
 /// Applicative apply over `RowDecoder`.
-pub def apply(df: RowDecoder (a -> b), da: RowDecoder a): RowDecoder b =
+pub verified def apply(df: RowDecoder (a -> b), da: RowDecoder a): RowDecoder b =
     RowDecoder((r) -> match decodeRow(df, r) {
         Err(e) -> Err(e),
         Ok(f) -> match decodeRow(da, r) {
@@ -247,25 +295,25 @@ pub def apply(df: RowDecoder (a -> b), da: RowDecoder a): RowDecoder b =
     })
 
 /// Monadic bind over `RowDecoder`.
-pub def andThen(f: a -> RowDecoder b, dec: RowDecoder a): RowDecoder b =
+pub verified def andThen(f: a -> RowDecoder b, dec: RowDecoder a): RowDecoder b =
     RowDecoder((r) -> match decodeRow(dec, r) {
         Err(e) -> Err(e),
         Ok(a) -> decodeRow(f(a), r),
     })
 
-pub def (<$>)(f: a -> b, dec: RowDecoder a): RowDecoder b = map(f, dec)
-pub def (<*>)(df: RowDecoder (a -> b), da: RowDecoder a): RowDecoder b = apply(df, da)
-pub def (>>=)(dec: RowDecoder a, f: a -> RowDecoder b): RowDecoder b = andThen(f, dec)
+pub verified def (<$>)(f: a -> b, dec: RowDecoder a): RowDecoder b = map(f, dec)
+pub verified def (<*>)(df: RowDecoder (a -> b), da: RowDecoder a): RowDecoder b = apply(df, da)
+pub verified def (>>=)(dec: RowDecoder a, f: a -> RowDecoder b): RowDecoder b = andThen(f, dec)
 
 /// Alternative choice between two `RowDecoder`s.
-pub def (<|>)(d1: RowDecoder a, d2: RowDecoder a): RowDecoder a =
+pub verified def (<|>)(d1: RowDecoder a, d2: RowDecoder a): RowDecoder a =
     RowDecoder((r) -> match decodeRow(d1, r) {
         Ok(x) -> Ok(x),
         Err(_) -> decodeRow(d2, r),
     })
 
 /// Decode a required named column directly.
-pub def field(name: String, vdec: ValDecoder a): RowDecoder a =
+pub verified def field(name: String, vdec: ValDecoder a): RowDecoder a =
     RowDecoder((r) -> {
         let v = rowGetVal(r, name)?;
         match runVal(vdec, v) {
@@ -275,52 +323,50 @@ pub def field(name: String, vdec: ValDecoder a): RowDecoder a =
     })
 
 /// Decode an optional/nullable named column (`None` on `NULL`).
-pub def fieldOpt(name: String, vdec: ValDecoder a): RowDecoder (Option a) =
+pub verified def fieldOpt(name: String, vdec: ValDecoder a): RowDecoder (Option a) =
     field(name, nullable(vdec))
 
 /// Decode a nullable named column with a default fallback when `NULL`.
-pub def fieldOr(name: String, vdec: ValDecoder a, fallback: a): RowDecoder a =
+pub verified def fieldOr(name: String, vdec: ValDecoder a, fallback: a): RowDecoder a =
     map((opt) -> match opt { Some(x) -> x, None -> fallback }, fieldOpt(name, vdec))
 
 /// Decode a required positional column by 0-based index.
-pub def fieldAt(idx: Int, vdec: ValDecoder a): RowDecoder a =
+pub verified def fieldAt(idx: Int, vdec: ValDecoder a): RowDecoder a =
     RowDecoder((r) -> {
         let v = rowGetValAt(r, idx)?;
         match runVal(vdec, v) {
             Ok(x) -> Ok(x),
             Err(e) -> {
-                let cname =
-                    if (idx >= 0 && idx < immArrayLen(r.colNames)) immArrayGet(r.colNames, idx)
-                    else "#" + intToStr(idx);
+                let cname = iaGetStrOr(r.colNames, idx, "#" + intToStr(idx));
                 Err(withErrCol(e, cname))
             },
         }
     })
 
 /// Decode a nullable positional column by 0-based index.
-pub def fieldAtOpt(idx: Int, vdec: ValDecoder a): RowDecoder (Option a) =
+pub verified def fieldAtOpt(idx: Int, vdec: ValDecoder a): RowDecoder (Option a) =
     fieldAt(idx, nullable(vdec))
 
 /// Pipeline combinator: feed required named column `name` into constructor decoder (`succeed(Ctor) |> col("id", i64) |> col("sym", text)`).
-pub def col(name: String, vdec: ValDecoder a): RowDecoder (a -> b) -> RowDecoder b =
+pub verified def col(name: String, vdec: ValDecoder a): RowDecoder (a -> b) -> RowDecoder b =
     (df) -> apply(df, field(name, vdec))
 
 /// Pipeline combinator: feed optional/nullable named column `name` (`Option a`) into constructor decoder.
-pub def colOpt(name: String, vdec: ValDecoder a): RowDecoder (Option a -> b) -> RowDecoder b =
+pub verified def colOpt(name: String, vdec: ValDecoder a): RowDecoder (Option a -> b) -> RowDecoder b =
     (df) -> apply(df, fieldOpt(name, vdec))
 
 /// Pipeline combinator: feed named column `name` with fallback default when `NULL`.
-pub def colOr(name: String, vdec: ValDecoder a, fallback: a): RowDecoder (a -> b) -> RowDecoder b =
+pub verified def colOr(name: String, vdec: ValDecoder a, fallback: a): RowDecoder (a -> b) -> RowDecoder b =
     (df) -> apply(df, fieldOr(name, vdec, fallback))
 
 /// Pipeline combinator: feed required 0-based positional column `idx`.
-pub def colAt(idx: Int, vdec: ValDecoder a): RowDecoder (a -> b) -> RowDecoder b =
+pub verified def colAt(idx: Int, vdec: ValDecoder a): RowDecoder (a -> b) -> RowDecoder b =
     (df) -> apply(df, fieldAt(idx, vdec))
 
 /// Pipeline combinator: feed optional 0-based positional column `idx`.
-pub def colAtOpt(idx: Int, vdec: ValDecoder a): RowDecoder (Option a -> b) -> RowDecoder b =
+pub verified def colAtOpt(idx: Int, vdec: ValDecoder a): RowDecoder (Option a -> b) -> RowDecoder b =
     (df) -> apply(df, fieldAtOpt(idx, vdec))
 
 /// Pipeline combinator: inject a constant value.
-pub def hardcoded(val: a): RowDecoder (a -> b) -> RowDecoder b =
+pub verified def hardcoded(val: a): RowDecoder (a -> b) -> RowDecoder b =
     (df) -> apply(df, succeed(val))

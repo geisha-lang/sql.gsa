@@ -31,7 +31,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang lld xz-utils curl ca-certificates
+          sudo apt-get install -y clang lld xz-utils curl ca-certificates z3
 
       - name: Install tools (macOS)
         if: runner.os == 'macOS'
@@ -40,6 +40,7 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           command -v xz >/dev/null 2>&1 || brew install xz
+          command -v z3 >/dev/null 2>&1 || brew install z3
 
       - name: Resolve Geisha compiler commit
         id: geisha-rev
@@ -68,10 +69,12 @@ jobs:
       - name: Add Geisha to PATH
         run: echo "$HOME/.geisha/bin" >> "$GITHUB_PATH"
 
-      - name: Typecheck, docs & test suite
+      - name: Typecheck, verify, docs & test suite
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           geisha check
+          geisha verify
+          geisha verify --pkg sql=src src/migrate.gsa
           geisha doc sql >/dev/null
           geisha test

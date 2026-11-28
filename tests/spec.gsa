@@ -9,12 +9,12 @@ use sys.io.eprintLn
 use sys.proc.exit
 
 use sql.{
-    SqlBytes, bytesEmpty, bytesFromList, bytesToList, bytesFromStr, bytesToStr, bytesLen, bytesEq,
+    SqlBytes, bytesEmpty, bytesFromList, bytesToList, bytesFromStr, bytesToStr, bytesLen, bytesAt, bytesEq,
     SqlVal, SqlNull, SqlBool, SqlInt, SqlFloat, SqlText, SqlBlob,
     SqlErr, ErrNotFound, ErrNullValue, ErrTypeMismatch, ErrSyntax, formatSqlErr, formatSqlErrKind,
     ToSql, toSql, FromSql, fromSql, ToRow, toRowFields,
     SqlParam, (:=), p,
-    SqlRow, SqlRows, makeSqlRows, rowsCount, colsCount, rowAt, rowGet,
+    SqlRow, SqlRows, makeSqlRows, rowsCount, colsCount, colNameAt, rowAt, rowGet, rowGetValAt,
     RowDecoder, decodeRow, decodeRows, (|>),
     succeed, col, colOpt, colOr, colAt, i64, int, float, bool, text, blob,
     SqlDialect, DialectSqlite, DialectPostgres, DialectMysql,
@@ -25,9 +25,9 @@ use sql.{
 use sql.dsl.{
     fromTable, asTable, select, selectCols, where_, groupBy, groupByExprs, orderBy, orderByAsc, orderByDesc, limit, offset,
     col as dcol, qcol, paramStr, paramFloat, paramI64, eq as dslEq, gt, and_, asCol, sum, countAll, fnCall, asc,
-    joinInner, compileSelect, compileSelectChecked, insertInto, setInsertFields, onConflictDoNothing, onConflictDoUpdate,
+    inParams, between, joinInner, joinLeft, compileSelect, compileSelectChecked, insertInto, setInsertFields, onConflictDoNothing, onConflictDoUpdate,
     compileInsert, compileInsertChecked, updateTable, setCol, whereUpdate, compileUpdate, compileUpdateChecked,
-    deleteFrom, whereDelete, compileDelete, runSelect, runInsert
+    deleteFrom, whereDelete, compileDelete, compileDeleteChecked, runSelect, runInsert
 }
 use sql.migrate.{migration, migrate, schemaVersion}
 
@@ -326,9 +326,84 @@ def testRowDecoderAndMockConn(): Result Void String = {
     Ok(())
 }
 
+def testContractAndBoundaryRegressions(): Result Void String = {
+    // SqlBytes out-of-bounds access returns 0 safely instead of trapping
+    let bs = bytesFromList([10, 255, 0, 42]);
+    assertTrue("bytesAt in-bounds", bytesAt(bs, 1) == 255)?;
+    assertTrue("bytesAt negative idx -> 0", bytesAt(bs, -1) == 0)?;
+    assertTrue("bytesAt past-end idx -> 0", bytesAt(bs, 4) == 0)?;
+
+    // SqlRows / SqlRow out-of-bounds checks
+    let rs = makeSqlRows(makeArrStr(["k", "v"]), makeArrRows([makeArrVal([p("a"), p(1)])]));
+    assertTrue("colNameAt in-bounds", colNameAt(rs, 1) == "v")?;
+    assertTrue("colNameAt negative -> empty", colNameAt(rs, -1) == "")?;
+    assertTrue("colNameAt past-end -> empty", colNameAt(rs, 2) == "")?;
+    assertTrue("rowAt negative -> Err", match rowAt(rs, -1) { Err(_) -> true, Ok(_) -> false })?;
+    assertTrue("rowAt past-end -> Err", match rowAt(rs, 1) { Err(_) -> true, Ok(_) -> false })?;
+    match rowAt(rs, 0) {
+        Ok(r0) -> {
+            assertTrue("rowGetValAt negative -> Err", match rowGetValAt(r0, -1) { Err(_) -> true, Ok(_) -> false })?;
+            assertTrue("rowGetValAt past-end -> Err", match rowGetValAt(r0, 2) { Err(_) -> true, Ok(_) -> false })?
+        },
+        Err(e) -> Err(formatSqlErr(e))?,
+    };
+
+    // Parameterized DSL regression: SQL injection payload stays in params, never interpolated into SQL string
+    let inj = "'; DROP TABLE orders; --";
+    let dslQ = fromTable("orders")
+        |> select([dcol("id")])
+        |> where_(and_(
+            dslEq(dcol("sym"), paramStr(inj)),
+            inParams(dcol("tier"), [p(1), p(2)])
+        ));
+    match compileSelectChecked(DialectPostgres, dslQ) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok((sqlStr, ps)) -> {
+            assertTrue("DSL emits $1..$3 placeholders", sqlStr == "SELECT \"id\" FROM \"orders\" WHERE ((\"sym\" = $1) AND (\"tier\" IN ($2, $3)))")?;
+            assertTrue("DSL param count == 3", std.list.listLen(ps) == 3)?
+        },
+    };
+    match compileUpdateChecked(DialectSqlite, updateTable("orders") |> setCol("sym", inj) |> whereUpdate(dslEq(dcol("id"), paramI64(intToI64(5))))) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok((uSql, uParams)) -> {
+            assertTrue("UPDATE uses placeholders only", uSql == "UPDATE \"orders\" SET \"sym\" = ? WHERE (\"id\" = ?)")?;
+            assertTrue("UPDATE params count == 2", std.list.listLen(uParams) == 2)?
+        },
+    };
+    match compileDeleteChecked(DialectPostgres, deleteFrom("orders") |> whereDelete(between(dcol("qty"), paramFloat(1.0), paramFloat(9.0)))) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok((dSql, dParams)) -> {
+            assertTrue("DELETE uses $1/$2", dSql == "DELETE FROM \"orders\" WHERE (\"qty\" BETWEEN $1 AND $2)")?;
+            assertTrue("DELETE params count == 2", std.list.listLen(dParams) == 2)?
+        },
+    };
+
+    // bindNamedSql boundary inputs (empty, trailing colon, unclosed quote/comment)
+    match bindNamedSql(DialectPostgres, "", Nil) {
+        Ok((s0, p0)) -> assertTrue("empty bindNamedSql", s0 == "" && std.list.listLen(p0) == 0)?,
+        Err(e) -> Err(formatSqlErr(e))?,
+    };
+    match bindNamedSql(DialectSqlite, "SELECT 'unclosed :x", Nil) {
+        Ok((su, pu)) -> assertTrue("unclosed quote ignored", su == "SELECT 'unclosed :x" && std.list.listLen(pu) == 0)?,
+        Err(e) -> Err(formatSqlErr(e))?,
+    };
+    match bindNamedSql(DialectSqlite, "SELECT /* unclosed :x", Nil) {
+        Ok((sc, pc)) -> assertTrue("unclosed comment ignored", sc == "SELECT /* unclosed :x" && std.list.listLen(pc) == 0)?,
+        Err(e) -> Err(formatSqlErr(e))?,
+    };
+
+    // Migrate validation contracts
+    let mcMig = newMockConn(DialectSqlite);
+    assertTrue("migrate rejects version <= 0", match migrate(mcMig, [migration(0, "bad", Nil)]) { Err(_) -> true, Ok(_) -> false })?;
+    assertTrue("migrate rejects non-ascending", match migrate(mcMig, [migration(2, "b", Nil), migration(1, "a", Nil)]) { Err(_) -> true, Ok(_) -> false })?;
+
+    Ok(())
+}
+
 def runAll(): Result Void String = {
     testValuesAndGenericToRow()?;
     testRowDecoderAndMockConn()?;
+    testContractAndBoundaryRegressions()?;
     Ok(())
 }
 

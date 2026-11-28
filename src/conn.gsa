@@ -20,7 +20,7 @@ pub data SqlDialect : Eq {
     DialectDuckdb,
 }
 
-pub def formatSqlDialect(d: SqlDialect): String = match d {
+pub verified def formatSqlDialect(d: SqlDialect): String = match d {
     DialectSqlite -> "sqlite",
     DialectPostgres -> "postgres",
     DialectMysql -> "mysql",
@@ -28,13 +28,13 @@ pub def formatSqlDialect(d: SqlDialect): String = match d {
 }
 
 /// Render a positional parameter placeholder (1-based) for `dialect`.
-pub def renderPlaceholder(dialect: SqlDialect, oneBasedIdx: Int): String = match dialect {
+pub verified def renderPlaceholder(dialect: SqlDialect, oneBasedIdx: Int): String = match dialect {
     DialectPostgres -> "$" + intToStr(oneBasedIdx),
     _ -> "?",
 }
 
 /// Quote a SQL identifier safely according to `dialect`.
-pub def quoteIdent(dialect: SqlDialect, name: String): String = {
+pub verified def quoteIdent(dialect: SqlDialect, name: String): String = {
     let q = match dialect {
         DialectMysql -> 96,
         _ -> 34,
@@ -43,7 +43,9 @@ pub def quoteIdent(dialect: SqlDialect, name: String): String = {
     bufPushByte(out, q);
     let n = strLen(name);
     let i = cellNew(0);
-    while (cellGet(i) < n) {
+    while (cellGet(i) < n)
+        invariant cellGet(i) >= 0 && cellGet(i) <= n
+    {
         let idx = cellGet(i);
         let b = strByteAt(name, idx);
         if (b == q) {
@@ -58,26 +60,146 @@ pub def quoteIdent(dialect: SqlDialect, name: String): String = {
     bufToString(out)
 }
 
-def isIdentStart(b: Int): Bool =
+verified def isIdentStart(b: Int): Bool =
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
 
-def isIdentCont(b: Int): Bool =
+verified def isIdentCont(b: Int): Bool =
     isIdentStart(b) || (b >= 48 && b <= 57)
 
-def normalizeParamKey(k: String): String =
+verified def normalizeParamKey(k: String): String
+    ensures r -> strLen(r) >= 0 && strLen(r) <= strLen(k)
+=
     if (strLen(k) > 0 && strByteAt(k, 0) == 58) strSlice(k, 1, strLen(k)) else k
 
-def isPgEscapeStringPrefix(sql: String, quoteIdx: Int): Bool =
+verified def isPgEscapeStringPrefix(sql: String, quoteIdx: Int): Bool
+    requires 0 <= quoteIdx && quoteIdx <= strLen(sql)
+    ensures r -> r ==> quoteIdx >= 1
+=
     if (quoteIdx <= 0) false
     else {
         let p = strByteAt(sql, quoteIdx - 1);
         (p == 69 || p == 101) && (quoteIdx == 1 || !isIdentCont(strByteAt(sql, quoteIdx - 2)))
     }
 
+verified def scanQuotedLiteralEnd(
+    sql: String,
+    idx: Int,
+    n: Int,
+    q: Int,
+    useBackslash: Bool
+): Int
+    requires n == strLen(sql) && idx >= 0 && idx < n
+    ensures r -> r > idx && r <= n
+= {
+    let pos = cellNew(idx + 1);
+    let done = cellNew(false);
+    while (cellGet(pos) < n && !cellGet(done))
+        invariant cellGet(pos) > idx && cellGet(pos) <= n
+    {
+        let j = cellGet(pos);
+        let c = strByteAt(sql, j);
+        let step = if (useBackslash && c == 92 && j + 1 < n) {
+            2
+        } else if (c == q) {
+            if (j + 1 < n && strByteAt(sql, j + 1) == q) {
+                2
+            } else {
+                cellSet(done, true);
+                1
+            }
+        } else {
+            1
+        };
+        cellSet(pos, j + step)
+    };
+    cellGet(pos)
+}
+
+verified def scanBracketIdentEnd(sql: String, idx: Int, n: Int): Int
+    requires n == strLen(sql) && idx >= 0 && idx < n
+    ensures r -> r > idx && r <= n
+= {
+    let pos = cellNew(idx + 1);
+    let done = cellNew(false);
+    while (cellGet(pos) < n && !cellGet(done))
+        invariant cellGet(pos) > idx && cellGet(pos) <= n
+    {
+        let j = cellGet(pos);
+        let c = strByteAt(sql, j);
+        if (c == 93) cellSet(done, true) else ();
+        cellSet(pos, j + 1)
+    };
+    cellGet(pos)
+}
+
+verified def scanLineCommentEnd(sql: String, idx: Int, n: Int): Int
+    requires n == strLen(sql) && idx >= 0 && idx < n
+    ensures r -> r >= idx && r <= n
+= {
+    let pos = cellNew(idx);
+    while (cellGet(pos) < n && strByteAt(sql, cellGet(pos)) != 10)
+        invariant cellGet(pos) >= idx && cellGet(pos) <= n
+    {
+        let j = cellGet(pos);
+        cellSet(pos, j + 1)
+    };
+    cellGet(pos)
+}
+
+verified def scanBlockCommentEnd(sql: String, idx: Int, n: Int): Int
+    requires n == strLen(sql) && idx >= 0 && idx < n - 1
+    ensures r -> r > idx && r <= n
+= {
+    let pos = cellNew(idx + 2);
+    let closed = cellNew(false);
+    while (cellGet(pos) < n && !cellGet(closed))
+        invariant cellGet(pos) > idx && cellGet(pos) <= n
+    {
+        let j = cellGet(pos);
+        let c = strByteAt(sql, j);
+        let step = if (c == 42 && j + 1 < n && strByteAt(sql, j + 1) == 47) {
+            cellSet(closed, true);
+            2
+        } else {
+            1
+        };
+        cellSet(pos, j + step)
+    };
+    cellGet(pos)
+}
+
+verified def scanColonsEnd(sql: String, idx: Int, n: Int): Int
+    requires n == strLen(sql) && idx >= 0 && idx < n
+    ensures r -> r >= idx && r <= n
+= {
+    let pos = cellNew(idx);
+    while (cellGet(pos) < n && strByteAt(sql, cellGet(pos)) == 58)
+        invariant cellGet(pos) >= idx && cellGet(pos) <= n
+    {
+        let j = cellGet(pos);
+        cellSet(pos, j + 1)
+    };
+    cellGet(pos)
+}
+
+verified def scanIdentEnd(sql: String, start: Int, n: Int): Int
+    requires n == strLen(sql) && start >= 0 && start <= n
+    ensures r -> r >= start && r <= n
+= {
+    let j = cellNew(start);
+    while (cellGet(j) < n && isIdentCont(strByteAt(sql, cellGet(j))))
+        invariant cellGet(j) >= start && cellGet(j) <= n
+    {
+        let cur = cellGet(j);
+        cellSet(j, cur + 1)
+    };
+    cellGet(j)
+}
+
 /// Rewrite portable `:name` named parameters in `sql` into backend placeholders (`?` or `$N`)
 /// while ignoring string literals (`'...'`, Postgres `E'...'`, MySQL `\'`), quoted identifiers
 /// (`"..."`, `` `...` ``, SQLite `[...]`), `--` / `/* ... */` comments, and `::`+ casts.
-pub def bindNamedSql(
+pub verified def bindNamedSql(
     dialect: SqlDialect,
     sql: String,
     named: List SqlParam
@@ -99,88 +221,46 @@ pub def bindNamedSql(
     let paramIdx = cellNew(0);
     let n = strLen(sql);
     let i = cellNew(0);
+    let hasErr = cellNew(false);
     let errCell: Cell (Option SqlErr) = cellNew(None);
 
-    while (cellGet(i) < n && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+    while (cellGet(i) < n && !cellGet(hasErr))
+        invariant cellGet(i) >= 0 && cellGet(i) <= n
+    {
         let idx = cellGet(i);
         let b = strByteAt(sql, idx);
 
-        if (b == 39 || b == 34 || b == 96) {
-            let q = b;
-            let useBackslash = (dialect == DialectMysql) || (dialect == DialectPostgres && q == 39 && isPgEscapeStringPrefix(sql, idx));
-            bufPushByte(out, q);
-            cellSet(i, idx + 1);
-            let done = cellNew(false);
-            while (cellGet(i) < n && !cellGet(done)) {
-                let j = cellGet(i);
-                let c = strByteAt(sql, j);
-                bufPushByte(out, c);
-                cellSet(i, j + 1);
-                if (useBackslash && c == 92 && j + 1 < n) {
-                    bufPushByte(out, strByteAt(sql, j + 1));
-                    cellSet(i, j + 2)
-                } else if (c == q) {
-                    if (j + 1 < n && strByteAt(sql, j + 1) == q) {
-                        bufPushByte(out, q);
-                        cellSet(i, j + 2)
-                    } else {
-                        cellSet(done, true)
-                    }
-                } else ()
-            }
+        let nextI = if (b == 39 || b == 34 || b == 96) {
+            let useBackslash = (dialect == DialectMysql) || (dialect == DialectPostgres && b == 39 && isPgEscapeStringPrefix(sql, idx));
+            let endPos = scanQuotedLiteralEnd(sql, idx, n, b, useBackslash);
+            bufPushStr(out, strSlice(sql, idx, endPos));
+            endPos
         } else if (dialect == DialectSqlite && b == 91) {
-            // SQLite `[...]` bracketed identifier
-            bufPushByte(out, 91);
-            cellSet(i, idx + 1);
-            let done = cellNew(false);
-            while (cellGet(i) < n && !cellGet(done)) {
-                let j = cellGet(i);
-                let c = strByteAt(sql, j);
-                bufPushByte(out, c);
-                cellSet(i, j + 1);
-                if (c == 93) cellSet(done, true) else ()
-            }
+            let endPos = scanBracketIdentEnd(sql, idx, n);
+            bufPushStr(out, strSlice(sql, idx, endPos));
+            endPos
         } else if (b == 45 && idx + 1 < n && strByteAt(sql, idx + 1) == 45) {
-            // `--` line comment
-            while (cellGet(i) < n && strByteAt(sql, cellGet(i)) != 10) {
-                let j = cellGet(i);
-                bufPushByte(out, strByteAt(sql, j));
-                cellSet(i, j + 1)
-            }
+            let endPos = scanLineCommentEnd(sql, idx, n);
+            bufPushStr(out, strSlice(sql, idx, endPos));
+            endPos
         } else if (b == 47 && idx + 1 < n && strByteAt(sql, idx + 1) == 42) {
-            // `/* ... */` block comment
-            bufPushByte(out, 47);
-            bufPushByte(out, 42);
-            cellSet(i, idx + 2);
-            let closed = cellNew(false);
-            while (cellGet(i) < n && !cellGet(closed)) {
-                let j = cellGet(i);
-                let c = strByteAt(sql, j);
-                bufPushByte(out, c);
-                cellSet(i, j + 1);
-                if (c == 42 && j + 1 < n && strByteAt(sql, j + 1) == 47) {
-                    bufPushByte(out, 47);
-                    cellSet(i, j + 2);
-                    cellSet(closed, true)
-                } else ()
-            }
+            let endPos = scanBlockCommentEnd(sql, idx, n);
+            bufPushStr(out, strSlice(sql, idx, endPos));
+            endPos
         } else if (b == 58) {
-            // `:` - skip any contiguous run of 2+ colons (`::`, `:::`, etc.)
             if (idx + 1 < n && strByteAt(sql, idx + 1) == 58) {
-                while (cellGet(i) < n && strByteAt(sql, cellGet(i)) == 58) {
-                    bufPushByte(out, 58);
-                    cellSet(i, cellGet(i) + 1)
-                }
+                let endPos = scanColonsEnd(sql, idx, n);
+                bufPushStr(out, strSlice(sql, idx, endPos));
+                endPos
             } else if (idx + 1 < n && isIdentStart(strByteAt(sql, idx + 1))) {
                 let start = idx + 1;
-                let j = cellNew(start);
-                while (cellGet(j) < n && isIdentCont(strByteAt(sql, cellGet(j)))) {
-                    cellSet(j, cellGet(j) + 1)
-                };
-                let end = cellGet(j);
+                let end = scanIdentEnd(sql, start, n);
                 let pname = strSlice(sql, start, end);
                 match strMapGet(map, pname) {
-                    None -> cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, "missing named SQL parameter ':" + pname + "'"))),
+                    None -> {
+                        cellSet(hasErr, true);
+                        cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, "missing named SQL parameter ':" + pname + "'")))
+                    },
                     Some(v) -> {
                         let nextIdx = cellGet(paramIdx) + 1;
                         cellSet(paramIdx, nextIdx);
@@ -188,15 +268,16 @@ pub def bindNamedSql(
                         cellSet(boundRev, Cons(v, cellGet(boundRev)))
                     },
                 };
-                cellSet(i, end)
+                end
             } else {
                 bufPushByte(out, b);
-                cellSet(i, idx + 1)
+                idx + 1
             }
         } else {
             bufPushByte(out, b);
-            cellSet(i, idx + 1)
-        }
+            idx + 1
+        };
+        cellSet(i, nextI)
     };
 
     match cellGet(errCell) {
@@ -294,9 +375,13 @@ pub def withTx(conn, body: () -> Result a SqlErr): forall c a. (SqlConn c) => (c
     }
 }
 
-def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
+verified def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
 
-def validateRowFields(opName: String, fields: List (String, SqlVal)): Result Void SqlErr =
+verified def isValidColName(cname: String): Bool
+    ensures r -> r ==> strLen(cname) > 0
+= strLen(cname) > 0 && !isDigitByte(strByteAt(cname, 0))
+
+verified def validateRowFields(opName: String, fields: List (String, SqlVal)): Result Void SqlErr =
     match fields {
         Nil -> Err(sqlErr(ErrSyntax, 0, 0, opName + " requires at least one named field")),
         _ -> {
@@ -306,7 +391,7 @@ def validateRowFields(opName: String, fields: List (String, SqlVal)): Result Voi
             while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
                 match cellGet(cur) {
                     Cons((cname, _), rest) -> {
-                        if (strLen(cname) == 0 || isDigitByte(strByteAt(cname, 0))) {
+                        if (!isValidColName(cname)) {
                             cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, opName + ": invalid column name '" + cname + "' (positional tuple or unnamed fields are not supported by ToRow)")))
                         } else if (strMapContains(seen, cname)) {
                             cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, opName + ": duplicate column name '" + cname + "' (nested structs with colliding field names must be flattened)")))
@@ -357,7 +442,7 @@ pub def insertRow(conn, table: String, rec): forall c r. (SqlConn c, ToRow r) =>
     dbExec(conn, sqlStr, listRev(cellGet(paramsRev)))
 }
 
-def strInList(xs: List String, target: String): Bool = match xs {
+verified def strInList(xs: List String, target: String): Bool = match xs {
     Nil -> false,
     Cons(h, t) -> if (h == target) true else strInList(t, target),
 }

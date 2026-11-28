@@ -17,7 +17,7 @@ use sql.conn.{
 }
 
 /// Pipeline operator.
-pub def (|>)(x: a, f: a -> b): b = f(x)
+pub verified def (|>)(x: a, f: a -> b): b = f(x)
 
 // ---- Expressions ----
 
@@ -81,63 +81,63 @@ pub data SelectQuery {
 
 // ---- Expression constructors ----
 
-pub def col(name: String): SqlExpr = ECol(name)
-pub def qcol(table: String, name: String): SqlExpr = EQualCol(table, name)
-pub def param(val): forall a. (ToSql a) => a -> SqlExpr = EParam(toSql(val))
-pub def paramBool(b: Bool): SqlExpr = EParam(sqlBool(b))
-pub def paramInt(n: Int): SqlExpr = EParam(sqlInt(n))
-pub def paramI64(n: Int64): SqlExpr = EParam(sqlI64(n))
-pub def paramFloat(x: Float): SqlExpr = EParam(sqlFloat(x))
-pub def paramStr(s: String): SqlExpr = EParam(sqlText(s))
-pub def paramBlob(bs: SqlBytes): SqlExpr = EParam(sqlBlob(bs))
-pub def litNull(): SqlExpr = ENull
-pub def rawExpr(sql: String): SqlExpr = ERaw(sql)
+pub verified def col(name: String): SqlExpr = ECol(name)
+pub verified def qcol(table: String, name: String): SqlExpr = EQualCol(table, name)
+pub verified def param(val): forall a. (ToSql a) => a -> SqlExpr = EParam(toSql(val))
+pub verified def paramBool(b: Bool): SqlExpr = EParam(sqlBool(b))
+pub verified def paramInt(n: Int): SqlExpr = EParam(sqlInt(n))
+pub verified def paramI64(n: Int64): SqlExpr = EParam(sqlI64(n))
+pub verified def paramFloat(x: Float): SqlExpr = EParam(sqlFloat(x))
+pub verified def paramStr(s: String): SqlExpr = EParam(sqlText(s))
+pub verified def paramBlob(bs: SqlBytes): SqlExpr = EParam(sqlBlob(bs))
+pub verified def litNull(): SqlExpr = ENull
+pub verified def rawExpr(sql: String): SqlExpr = ERaw(sql)
 
-pub def eq(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("=", a, b)
-pub def neq(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("<>", a, b)
-pub def lt(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("<", a, b)
-pub def lte(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("<=", a, b)
-pub def gt(a: SqlExpr, b: SqlExpr): SqlExpr = EBin(">", a, b)
-pub def gte(a: SqlExpr, b: SqlExpr): SqlExpr = EBin(">=", a, b)
+pub verified def eq(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("=", a, b)
+pub verified def neq(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("<>", a, b)
+pub verified def lt(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("<", a, b)
+pub verified def lte(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("<=", a, b)
+pub verified def gt(a: SqlExpr, b: SqlExpr): SqlExpr = EBin(">", a, b)
+pub verified def gte(a: SqlExpr, b: SqlExpr): SqlExpr = EBin(">=", a, b)
 
-pub def and_(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("AND", a, b)
-pub def or_(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("OR", a, b)
-pub def not_(a: SqlExpr): SqlExpr = EUnary("NOT", a)
-pub def isNull(a: SqlExpr): SqlExpr = EPostfix(a, "IS NULL")
-pub def isNotNull(a: SqlExpr): SqlExpr = EPostfix(a, "IS NOT NULL")
-pub def like(a: SqlExpr, pattern: String): SqlExpr = EBin("LIKE", a, EParam(sqlText(pattern)))
-pub def between(x: SqlExpr, lo: SqlExpr, hi: SqlExpr): SqlExpr = EBetween(x, lo, hi)
+pub verified def and_(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("AND", a, b)
+pub verified def or_(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("OR", a, b)
+pub verified def not_(a: SqlExpr): SqlExpr = EUnary("NOT", a)
+pub verified def isNull(a: SqlExpr): SqlExpr = EPostfix(a, "IS NULL")
+pub verified def isNotNull(a: SqlExpr): SqlExpr = EPostfix(a, "IS NOT NULL")
+pub verified def like(a: SqlExpr, pattern: String): SqlExpr = EBin("LIKE", a, EParam(sqlText(pattern)))
+pub verified def between(x: SqlExpr, lo: SqlExpr, hi: SqlExpr): SqlExpr = EBetween(x, lo, hi)
 
-def mapParamExprs(xs: List SqlVal): List SqlExpr = match xs {
+verified def mapParamExprs(xs: List SqlVal): List SqlExpr = match xs {
     Nil -> Nil,
     Cons(h, t) -> Cons(EParam(h), mapParamExprs(t)),
 }
 
-pub def inParams(x: SqlExpr, vals: List SqlVal): SqlExpr = EIn(x, mapParamExprs(vals))
+pub verified def inParams(x: SqlExpr, vals: List SqlVal): SqlExpr = EIn(x, mapParamExprs(vals))
 
-pub def add(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("+", a, b)
-pub def sub(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("-", a, b)
-pub def mul(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("*", a, b)
-pub def div(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("/", a, b)
+pub verified def add(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("+", a, b)
+pub verified def sub(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("-", a, b)
+pub verified def mul(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("*", a, b)
+pub verified def div(a: SqlExpr, b: SqlExpr): SqlExpr = EBin("/", a, b)
 
-pub def asCol(e: SqlExpr, alias: String): SqlExpr = EAlias(e, alias)
-pub def fnCall(name: String, args: List SqlExpr): SqlExpr = EFn(name, args)
-pub def sum(e: SqlExpr): SqlExpr = EFn("SUM", [e])
-pub def avg(e: SqlExpr): SqlExpr = EFn("AVG", [e])
-pub def min_(e: SqlExpr): SqlExpr = EFn("MIN", [e])
-pub def max_(e: SqlExpr): SqlExpr = EFn("MAX", [e])
-pub def countAll(): SqlExpr = ECountAll
-pub def countCol(e: SqlExpr): SqlExpr = EFn("COUNT", [e])
-pub def countDistinct(e: SqlExpr): SqlExpr = ECountDistinct(e)
-pub def coalesce(a: SqlExpr, b: SqlExpr): SqlExpr = EFn("COALESCE", [a, b])
+pub verified def asCol(e: SqlExpr, alias: String): SqlExpr = EAlias(e, alias)
+pub verified def fnCall(name: String, args: List SqlExpr): SqlExpr = EFn(name, args)
+pub verified def sum(e: SqlExpr): SqlExpr = EFn("SUM", [e])
+pub verified def avg(e: SqlExpr): SqlExpr = EFn("AVG", [e])
+pub verified def min_(e: SqlExpr): SqlExpr = EFn("MIN", [e])
+pub verified def max_(e: SqlExpr): SqlExpr = EFn("MAX", [e])
+pub verified def countAll(): SqlExpr = ECountAll
+pub verified def countCol(e: SqlExpr): SqlExpr = EFn("COUNT", [e])
+pub verified def countDistinct(e: SqlExpr): SqlExpr = ECountDistinct(e)
+pub verified def coalesce(a: SqlExpr, b: SqlExpr): SqlExpr = EFn("COALESCE", [a, b])
 
-pub def asc(e: SqlExpr): OrderItem = OrderItem(e, Asc)
-pub def desc(e: SqlExpr): OrderItem = OrderItem(e, Desc)
+pub verified def asc(e: SqlExpr): OrderItem = OrderItem(e, Asc)
+pub verified def desc(e: SqlExpr): OrderItem = OrderItem(e, Desc)
 
 // ---- Select Query pipeline combinators ----
 
 /// Start a SELECT pipeline from `table`.
-pub def fromTable(table: String): SelectQuery =
+pub verified def fromTable(table: String): SelectQuery =
     MkSelectQuery {
         table: table,
         alias: None,
@@ -152,7 +152,7 @@ pub def fromTable(table: String): SelectQuery =
         offsetOpt: None,
     }
 
-pub def asTable(alias: String): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def asTable(alias: String): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: Some(alias),
@@ -167,7 +167,7 @@ pub def asTable(alias: String): SelectQuery -> SelectQuery = (q: SelectQuery) ->
         offsetOpt: q.offsetOpt,
     }
 
-pub def select(exprs: List SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def select(exprs: List SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: q.alias,
@@ -182,15 +182,15 @@ pub def select(exprs: List SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuer
         offsetOpt: q.offsetOpt,
     }
 
-def mapColNames(names: List String): List SqlExpr = match names {
+verified def mapColNames(names: List String): List SqlExpr = match names {
     Nil -> Nil,
     Cons(h, t) -> Cons(ECol(h), mapColNames(t)),
 }
 
-pub def selectCols(names: List String): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def selectCols(names: List String): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     select(mapColNames(names))(q)
 
-pub def distinct(): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def distinct(): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: q.alias,
@@ -206,7 +206,7 @@ pub def distinct(): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     }
 
 /// Add a WHERE predicate (multiple `where_` calls combine with `AND`).
-pub def where_(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> {
+pub verified def where_(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> {
     let nextWhere = match q.whereExpr {
         None -> Some(pred),
         Some(prev) -> Some(and_(prev, pred)),
@@ -227,7 +227,7 @@ pub def where_(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> 
 }
 
 /// Add GROUP BY expressions (e.g. `[qcol("o", "sym")]` for JOIN queries).
-pub def groupByExprs(exprs: List SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def groupByExprs(exprs: List SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: q.alias,
@@ -243,10 +243,10 @@ pub def groupByExprs(exprs: List SqlExpr): SelectQuery -> SelectQuery = (q: Sele
     }
 
 /// Add GROUP BY column names.
-pub def groupBy(cols: List String): SelectQuery -> SelectQuery =
+pub verified def groupBy(cols: List String): SelectQuery -> SelectQuery =
     groupByExprs(mapColNames(cols))
 
-pub def having(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> {
+pub verified def having(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> {
     let nextHaving = match q.havingExpr {
         None -> Some(pred),
         Some(prev) -> Some(and_(prev, pred)),
@@ -266,7 +266,7 @@ pub def having(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> 
     }
 }
 
-pub def orderBy(items: List OrderItem): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def orderBy(items: List OrderItem): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: q.alias,
@@ -281,19 +281,19 @@ pub def orderBy(items: List OrderItem): SelectQuery -> SelectQuery = (q: SelectQ
         offsetOpt: q.offsetOpt,
     }
 
-pub def orderByAsc(colName: String): SelectQuery -> SelectQuery =
+pub verified def orderByAsc(colName: String): SelectQuery -> SelectQuery =
     orderBy([OrderItem(ECol(colName), Asc)])
 
-pub def orderByDesc(colName: String): SelectQuery -> SelectQuery =
+pub verified def orderByDesc(colName: String): SelectQuery -> SelectQuery =
     orderBy([OrderItem(ECol(colName), Desc)])
 
-pub def orderByExprAsc(e: SqlExpr): SelectQuery -> SelectQuery =
+pub verified def orderByExprAsc(e: SqlExpr): SelectQuery -> SelectQuery =
     orderBy([OrderItem(e, Asc)])
 
-pub def orderByExprDesc(e: SqlExpr): SelectQuery -> SelectQuery =
+pub verified def orderByExprDesc(e: SqlExpr): SelectQuery -> SelectQuery =
     orderBy([OrderItem(e, Desc)])
 
-pub def limit(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def limit(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: q.alias,
@@ -308,7 +308,7 @@ pub def limit(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
         offsetOpt: q.offsetOpt,
     }
 
-pub def offset(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def offset(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: q.alias,
@@ -323,7 +323,7 @@ pub def offset(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
         offsetOpt: Some(n),
     }
 
-pub def joinInner(table: String, alias: Option String, onExpr: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def joinInner(table: String, alias: Option String, onExpr: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: q.alias,
@@ -338,7 +338,7 @@ pub def joinInner(table: String, alias: Option String, onExpr: SqlExpr): SelectQ
         offsetOpt: q.offsetOpt,
     }
 
-pub def joinLeft(table: String, alias: Option String, onExpr: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+pub verified def joinLeft(table: String, alias: Option String, onExpr: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: q.alias,
@@ -367,7 +367,7 @@ pub data InsertQuery {
 }
 
 /// Start an INSERT builder for `table`.
-pub def insertInto(table: String): InsertQuery =
+pub verified def insertInto(table: String): InsertQuery =
     MkInsertQuery {
         table: table,
         columns: Nil,
@@ -377,7 +377,7 @@ pub def insertInto(table: String): InsertQuery =
     }
 
 /// Populate columns and values from `(column, SqlVal)` field pairs.
-pub def setInsertFields(fields: List (String, SqlVal)): InsertQuery -> InsertQuery = (iq: InsertQuery) -> {
+pub verified def setInsertFields(fields: List (String, SqlVal)): InsertQuery -> InsertQuery = (iq: InsertQuery) -> {
     let colsRev = cellNew(Nil);
     let valsRev = cellNew(Nil);
     let cur = cellNew(fields);
@@ -401,7 +401,7 @@ pub def setInsertFields(fields: List (String, SqlVal)): InsertQuery -> InsertQue
 }
 
 /// Add `ON CONFLICT (conflictCols) DO NOTHING` (or `ON CONFLICT DO NOTHING` when `conflictCols` is empty).
-pub def onConflictDoNothing(conflictCols: List String): InsertQuery -> InsertQuery = (iq: InsertQuery) ->
+pub verified def onConflictDoNothing(conflictCols: List String): InsertQuery -> InsertQuery = (iq: InsertQuery) ->
     MkInsertQuery {
         table: iq.table,
         columns: iq.columns,
@@ -411,7 +411,7 @@ pub def onConflictDoNothing(conflictCols: List String): InsertQuery -> InsertQue
     }
 
 /// Add `ON CONFLICT (conflictCols) DO UPDATE SET col = excluded.col, ...` (`ON DUPLICATE KEY UPDATE` on MySQL).
-pub def onConflictDoUpdate(conflictCols: List String, updateCols: List String): InsertQuery -> InsertQuery = (iq: InsertQuery) ->
+pub verified def onConflictDoUpdate(conflictCols: List String, updateCols: List String): InsertQuery -> InsertQuery = (iq: InsertQuery) ->
     MkInsertQuery {
         table: iq.table,
         columns: iq.columns,
@@ -429,24 +429,24 @@ pub data UpdateQuery {
     },
 }
 
-pub def updateTable(table: String): UpdateQuery =
+pub verified def updateTable(table: String): UpdateQuery =
     MkUpdateQuery { table: table, sets: Nil, whereExpr: None }
 
-pub def setCol(colName: String, val): forall a. (ToSql a) => (String, a) -> UpdateQuery -> UpdateQuery =
+pub verified def setCol(colName: String, val): forall a. (ToSql a) => (String, a) -> UpdateQuery -> UpdateQuery =
     (uq: UpdateQuery) -> MkUpdateQuery {
         table: uq.table,
         sets: listAppend(uq.sets, [(colName, toSql(val))]),
         whereExpr: uq.whereExpr,
     }
 
-pub def setVal(colName: String, val: SqlVal): UpdateQuery -> UpdateQuery =
+pub verified def setVal(colName: String, val: SqlVal): UpdateQuery -> UpdateQuery =
     (uq: UpdateQuery) -> MkUpdateQuery {
         table: uq.table,
         sets: listAppend(uq.sets, [(colName, val)]),
         whereExpr: uq.whereExpr,
     }
 
-pub def whereUpdate(pred: SqlExpr): UpdateQuery -> UpdateQuery = (uq: UpdateQuery) -> {
+pub verified def whereUpdate(pred: SqlExpr): UpdateQuery -> UpdateQuery = (uq: UpdateQuery) -> {
     let nextWhere = match uq.whereExpr {
         None -> Some(pred),
         Some(prev) -> Some(and_(prev, pred)),
@@ -462,10 +462,10 @@ pub data DeleteQuery {
     },
 }
 
-pub def deleteFrom(table: String): DeleteQuery =
+pub verified def deleteFrom(table: String): DeleteQuery =
     MkDeleteQuery { table: table, whereExpr: None }
 
-pub def whereDelete(pred: SqlExpr): DeleteQuery -> DeleteQuery = (dq: DeleteQuery) -> {
+pub verified def whereDelete(pred: SqlExpr): DeleteQuery -> DeleteQuery = (dq: DeleteQuery) -> {
     let nextWhere = match dq.whereExpr {
         None -> Some(pred),
         Some(prev) -> Some(and_(prev, pred)),
@@ -484,14 +484,18 @@ data CompileCtx {
     },
 }
 
-def isSafeFnName(name: String): Bool = {
+verified def isSafeFnName(name: String): Bool
+    ensures r -> (strLen(name) == 0) ==> !r
+= {
     let n = strLen(name);
     if (n == 0) false
     else {
         let ok = cellNew(true);
         let prevDot = cellNew(true);
         let i = cellNew(0);
-        while (cellGet(i) < n && cellGet(ok)) {
+        while (cellGet(i) < n && cellGet(ok))
+            invariant cellGet(i) >= 0 && cellGet(i) <= n
+        {
             let b = strByteAt(name, cellGet(i));
             let isAlphaNum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95;
             if (b == 46) {
@@ -509,26 +513,26 @@ def isSafeFnName(name: String): Bool = {
     }
 }
 
-def nextPlaceholder(ctx: CompileCtx, v: SqlVal): String = {
+verified def nextPlaceholder(ctx: CompileCtx, v: SqlVal): String = {
     let n = cellGet(ctx.paramCount) + 1;
     cellSet(ctx.paramCount, n);
     cellSet(ctx.paramsRev, Cons(v, cellGet(ctx.paramsRev)));
     renderPlaceholder(ctx.dialect, n)
 }
 
-def compileExprList(ctx: CompileCtx, xs: List SqlExpr, sep: String): String = match xs {
+verified def compileExprList(ctx: CompileCtx, xs: List SqlExpr, sep: String): String = match xs {
     Nil -> "",
     Cons(h, Nil) -> compileExpr(ctx, h),
     Cons(h, t) -> compileExpr(ctx, h) + sep + compileExprList(ctx, t, sep),
 }
 
-def compileIdentList(dialect: SqlDialect, xs: List String, sep: String): String = match xs {
+verified def compileIdentList(dialect: SqlDialect, xs: List String, sep: String): String = match xs {
     Nil -> "",
     Cons(h, Nil) -> quoteIdent(dialect, h),
     Cons(h, t) -> quoteIdent(dialect, h) + sep + compileIdentList(dialect, t, sep),
 }
 
-def compileOrderList(ctx: CompileCtx, xs: List OrderItem): String = match xs {
+verified def compileOrderList(ctx: CompileCtx, xs: List OrderItem): String = match xs {
     Nil -> "",
     Cons(OrderItem(e, dir), rest) -> {
         let s = compileExpr(ctx, e) + match dir { Asc -> " ASC", Desc -> " DESC" };
@@ -539,7 +543,7 @@ def compileOrderList(ctx: CompileCtx, xs: List OrderItem): String = match xs {
     },
 }
 
-def compileExpr(ctx: CompileCtx, e: SqlExpr): String = match e {
+verified def compileExpr(ctx: CompileCtx, e: SqlExpr): String = match e {
     ECol(name) -> quoteIdent(ctx.dialect, name),
     EQualCol(tbl, name) -> quoteIdent(ctx.dialect, tbl) + "." + quoteIdent(ctx.dialect, name),
     EParam(v) -> nextPlaceholder(ctx, v),
@@ -570,7 +574,7 @@ def compileExpr(ctx: CompileCtx, e: SqlExpr): String = match e {
     ERaw(s) -> s,
 }
 
-def compileJoins(ctx: CompileCtx, js: List JoinClause): String = match js {
+verified def compileJoins(ctx: CompileCtx, js: List JoinClause): String = match js {
     Nil -> "",
     Cons(j, rest) -> {
         let kw = match j.kind { InnerJoin -> " INNER JOIN ", LeftJoin -> " LEFT JOIN " };
@@ -583,7 +587,7 @@ def compileJoins(ctx: CompileCtx, js: List JoinClause): String = match js {
 }
 
 /// Compile a `SelectQuery` with validation (`Result (sql, params) SqlErr`).
-pub def compileSelectChecked(dialect: SqlDialect, q: SelectQuery): Result (String, List SqlVal) SqlErr = {
+pub verified def compileSelectChecked(dialect: SqlDialect, q: SelectQuery): Result (String, List SqlVal) SqlErr = {
     let ctx = MkCompileCtx {
         dialect: dialect,
         paramsRev: cellNew(Nil),
@@ -645,14 +649,14 @@ pub def compileSelectChecked(dialect: SqlDialect, q: SelectQuery): Result (Strin
 }
 
 /// Compile a `SelectQuery` into `(sql, params)` for `dialect`.
-pub def compileSelect(dialect: SqlDialect, q: SelectQuery): (String, List SqlVal) =
+pub verified def compileSelect(dialect: SqlDialect, q: SelectQuery): (String, List SqlVal) =
     match compileSelectChecked(dialect, q) {
         Ok(res) -> res,
         Err(_) -> ("", Nil),
     }
 
 /// Compile an `InsertQuery` with validation (`Result (sql, params) SqlErr`).
-pub def compileInsertChecked(dialect: SqlDialect, iq: InsertQuery): Result (String, List SqlVal) SqlErr = {
+pub verified def compileInsertChecked(dialect: SqlDialect, iq: InsertQuery): Result (String, List SqlVal) SqlErr = {
     let qtbl = quoteIdent(dialect, iq.table);
     match iq.columns {
         Nil -> match iq.conflictCols {
@@ -733,14 +737,14 @@ pub def compileInsertChecked(dialect: SqlDialect, iq: InsertQuery): Result (Stri
 }
 
 /// Compile an `InsertQuery` into `(sql, params)` for `dialect`.
-pub def compileInsert(dialect: SqlDialect, iq: InsertQuery): (String, List SqlVal) =
+pub verified def compileInsert(dialect: SqlDialect, iq: InsertQuery): (String, List SqlVal) =
     match compileInsertChecked(dialect, iq) {
         Ok(res) -> res,
         Err(_) -> ("", Nil),
     }
 
 /// Compile an `UpdateQuery` with validation (`Result (sql, params) SqlErr`).
-pub def compileUpdateChecked(dialect: SqlDialect, uq: UpdateQuery): Result (String, List SqlVal) SqlErr =
+pub verified def compileUpdateChecked(dialect: SqlDialect, uq: UpdateQuery): Result (String, List SqlVal) SqlErr =
     match uq.sets {
         Nil -> Err(sqlErr(ErrSyntax, 0, 0, "UPDATE requires at least one SET column")),
         _ -> {
@@ -779,14 +783,14 @@ pub def compileUpdateChecked(dialect: SqlDialect, uq: UpdateQuery): Result (Stri
     }
 
 /// Compile an `UpdateQuery` into `(sql, params)` for `dialect`.
-pub def compileUpdate(dialect: SqlDialect, uq: UpdateQuery): (String, List SqlVal) =
+pub verified def compileUpdate(dialect: SqlDialect, uq: UpdateQuery): (String, List SqlVal) =
     match compileUpdateChecked(dialect, uq) {
         Ok(res) -> res,
         Err(_) -> ("", Nil),
     }
 
 /// Compile a `DeleteQuery` with validation (`Result (sql, params) SqlErr`).
-pub def compileDeleteChecked(dialect: SqlDialect, dq: DeleteQuery): Result (String, List SqlVal) SqlErr = {
+pub verified def compileDeleteChecked(dialect: SqlDialect, dq: DeleteQuery): Result (String, List SqlVal) SqlErr = {
     let ctx = MkCompileCtx {
         dialect: dialect,
         paramsRev: cellNew(Nil),
@@ -807,7 +811,7 @@ pub def compileDeleteChecked(dialect: SqlDialect, dq: DeleteQuery): Result (Stri
 }
 
 /// Compile a `DeleteQuery` into `(sql, params)` for `dialect`.
-pub def compileDelete(dialect: SqlDialect, dq: DeleteQuery): (String, List SqlVal) =
+pub verified def compileDelete(dialect: SqlDialect, dq: DeleteQuery): (String, List SqlVal) =
     match compileDeleteChecked(dialect, dq) {
         Ok(res) -> res,
         Err(_) -> ("", Nil),
