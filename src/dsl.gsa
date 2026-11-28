@@ -2,13 +2,19 @@
 // Every literal/parameter compiles to backend placeholders (`?` or `$N`) + `List SqlVal`.
 
 use std.option.{Option, Some, None}
-use std.result.{Result}
+use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend}
-use std.buf.{bufNew, bufPushStr, bufToString}
+use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
 use std.str.{intToStr}
-use sql.value.{SqlVal, SqlBytes, SqlErr, ToSql, toSql, ToRow, toRowFields, sqlNull, sqlBool, sqlInt, sqlI64, sqlFloat, sqlText, sqlBlob}
+use sql.value.{
+    SqlVal, SqlBytes, SqlErr, ErrSyntax, sqlErr,
+    ToSql, toSql, sqlNull, sqlBool, sqlInt, sqlI64, sqlFloat, sqlText, sqlBlob
+}
 use sql.row.{SqlRows, RowDecoder}
-use sql.conn.{SqlConn, SqlDialect, quoteIdent, renderPlaceholder, dbDialect, dbExec, dbQuery, queryAs, queryOne, queryOneOpt}
+use sql.conn.{
+    SqlConn, SqlDialect, DialectSqlite, DialectMysql,
+    quoteIdent, renderPlaceholder, dbDialect, dbExec, dbQuery, queryAs, queryOne, queryOneOpt
+}
 
 /// Pipeline operator.
 pub def (|>)(x: a, f: a -> b): b = f(x)
@@ -65,7 +71,7 @@ pub data SelectQuery {
         projections: List SqlExpr,
         isDistinct: Bool,
         whereExpr: Option SqlExpr,
-        groupCols: List String,
+        groupExprs: List SqlExpr,
         havingExpr: Option SqlExpr,
         orderItems: List OrderItem,
         limitOpt: Option Int,
@@ -139,7 +145,7 @@ pub def fromTable(table: String): SelectQuery =
         projections: Nil,
         isDistinct: false,
         whereExpr: None,
-        groupCols: Nil,
+        groupExprs: Nil,
         havingExpr: None,
         orderItems: Nil,
         limitOpt: None,
@@ -154,7 +160,7 @@ pub def asTable(alias: String): SelectQuery -> SelectQuery = (q: SelectQuery) ->
         projections: q.projections,
         isDistinct: q.isDistinct,
         whereExpr: q.whereExpr,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: q.havingExpr,
         orderItems: q.orderItems,
         limitOpt: q.limitOpt,
@@ -169,7 +175,7 @@ pub def select(exprs: List SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuer
         projections: exprs,
         isDistinct: q.isDistinct,
         whereExpr: q.whereExpr,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: q.havingExpr,
         orderItems: q.orderItems,
         limitOpt: q.limitOpt,
@@ -192,7 +198,7 @@ pub def distinct(): SelectQuery -> SelectQuery = (q: SelectQuery) ->
         projections: q.projections,
         isDistinct: true,
         whereExpr: q.whereExpr,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: q.havingExpr,
         orderItems: q.orderItems,
         limitOpt: q.limitOpt,
@@ -212,7 +218,7 @@ pub def where_(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> 
         projections: q.projections,
         isDistinct: q.isDistinct,
         whereExpr: nextWhere,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: q.havingExpr,
         orderItems: q.orderItems,
         limitOpt: q.limitOpt,
@@ -220,7 +226,8 @@ pub def where_(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> 
     }
 }
 
-pub def groupBy(cols: List String): SelectQuery -> SelectQuery = (q: SelectQuery) ->
+/// Add GROUP BY expressions (e.g. `[qcol("o", "sym")]` for JOIN queries).
+pub def groupByExprs(exprs: List SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
         alias: q.alias,
@@ -228,12 +235,16 @@ pub def groupBy(cols: List String): SelectQuery -> SelectQuery = (q: SelectQuery
         projections: q.projections,
         isDistinct: q.isDistinct,
         whereExpr: q.whereExpr,
-        groupCols: listAppend(q.groupCols, cols),
+        groupExprs: listAppend(q.groupExprs, exprs),
         havingExpr: q.havingExpr,
         orderItems: q.orderItems,
         limitOpt: q.limitOpt,
         offsetOpt: q.offsetOpt,
     }
+
+/// Add GROUP BY column names.
+pub def groupBy(cols: List String): SelectQuery -> SelectQuery =
+    groupByExprs(mapColNames(cols))
 
 pub def having(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> {
     let nextHaving = match q.havingExpr {
@@ -247,7 +258,7 @@ pub def having(pred: SqlExpr): SelectQuery -> SelectQuery = (q: SelectQuery) -> 
         projections: q.projections,
         isDistinct: q.isDistinct,
         whereExpr: q.whereExpr,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: nextHaving,
         orderItems: q.orderItems,
         limitOpt: q.limitOpt,
@@ -263,7 +274,7 @@ pub def orderBy(items: List OrderItem): SelectQuery -> SelectQuery = (q: SelectQ
         projections: q.projections,
         isDistinct: q.isDistinct,
         whereExpr: q.whereExpr,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: q.havingExpr,
         orderItems: listAppend(q.orderItems, items),
         limitOpt: q.limitOpt,
@@ -276,6 +287,12 @@ pub def orderByAsc(colName: String): SelectQuery -> SelectQuery =
 pub def orderByDesc(colName: String): SelectQuery -> SelectQuery =
     orderBy([OrderItem(ECol(colName), Desc)])
 
+pub def orderByExprAsc(e: SqlExpr): SelectQuery -> SelectQuery =
+    orderBy([OrderItem(e, Asc)])
+
+pub def orderByExprDesc(e: SqlExpr): SelectQuery -> SelectQuery =
+    orderBy([OrderItem(e, Desc)])
+
 pub def limit(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
     MkSelectQuery {
         table: q.table,
@@ -284,7 +301,7 @@ pub def limit(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
         projections: q.projections,
         isDistinct: q.isDistinct,
         whereExpr: q.whereExpr,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: q.havingExpr,
         orderItems: q.orderItems,
         limitOpt: Some(n),
@@ -299,7 +316,7 @@ pub def offset(n: Int): SelectQuery -> SelectQuery = (q: SelectQuery) ->
         projections: q.projections,
         isDistinct: q.isDistinct,
         whereExpr: q.whereExpr,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: q.havingExpr,
         orderItems: q.orderItems,
         limitOpt: q.limitOpt,
@@ -314,7 +331,7 @@ pub def joinInner(table: String, alias: Option String, onExpr: SqlExpr): SelectQ
         projections: q.projections,
         isDistinct: q.isDistinct,
         whereExpr: q.whereExpr,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: q.havingExpr,
         orderItems: q.orderItems,
         limitOpt: q.limitOpt,
@@ -329,7 +346,7 @@ pub def joinLeft(table: String, alias: Option String, onExpr: SqlExpr): SelectQu
         projections: q.projections,
         isDistinct: q.isDistinct,
         whereExpr: q.whereExpr,
-        groupCols: q.groupCols,
+        groupExprs: q.groupExprs,
         havingExpr: q.havingExpr,
         orderItems: q.orderItems,
         limitOpt: q.limitOpt,
@@ -383,7 +400,7 @@ pub def setInsertFields(fields: List (String, SqlVal)): InsertQuery -> InsertQue
     }
 }
 
-/// Add `ON CONFLICT (conflictCols) DO NOTHING`.
+/// Add `ON CONFLICT (conflictCols) DO NOTHING` (or `ON CONFLICT DO NOTHING` when `conflictCols` is empty).
 pub def onConflictDoNothing(conflictCols: List String): InsertQuery -> InsertQuery = (iq: InsertQuery) ->
     MkInsertQuery {
         table: iq.table,
@@ -393,7 +410,7 @@ pub def onConflictDoNothing(conflictCols: List String): InsertQuery -> InsertQue
         conflictUpdateCols: Nil,
     }
 
-/// Add `ON CONFLICT (conflictCols) DO UPDATE SET col = excluded.col, ...`.
+/// Add `ON CONFLICT (conflictCols) DO UPDATE SET col = excluded.col, ...` (`ON DUPLICATE KEY UPDATE` on MySQL).
 pub def onConflictDoUpdate(conflictCols: List String, updateCols: List String): InsertQuery -> InsertQuery = (iq: InsertQuery) ->
     MkInsertQuery {
         table: iq.table,
@@ -463,7 +480,33 @@ data CompileCtx {
         dialect: SqlDialect,
         paramsRev: Cell (List SqlVal),
         paramCount: Cell Int,
+        errCell: Cell (Option SqlErr),
     },
+}
+
+def isSafeFnName(name: String): Bool = {
+    let n = strLen(name);
+    if (n == 0) false
+    else {
+        let ok = cellNew(true);
+        let prevDot = cellNew(true);
+        let i = cellNew(0);
+        while (cellGet(i) < n && cellGet(ok)) {
+            let b = strByteAt(name, cellGet(i));
+            let isAlphaNum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95;
+            if (b == 46) {
+                if (cellGet(prevDot) || cellGet(i) + 1 == n) cellSet(ok, false) else ();
+                cellSet(prevDot, true)
+            } else if (isAlphaNum) {
+                if (cellGet(prevDot) && (b >= 48 && b <= 57)) cellSet(ok, false) else ();
+                cellSet(prevDot, false)
+            } else {
+                cellSet(ok, false)
+            };
+            cellSet(i, cellGet(i) + 1)
+        };
+        cellGet(ok)
+    }
 }
 
 def nextPlaceholder(ctx: CompileCtx, v: SqlVal): String = {
@@ -504,7 +547,18 @@ def compileExpr(ctx: CompileCtx, e: SqlExpr): String = match e {
     EBin(op, a, b) -> "(" + compileExpr(ctx, a) + " " + op + " " + compileExpr(ctx, b) + ")",
     EUnary(op, a) -> "(" + op + " " + compileExpr(ctx, a) + ")",
     EPostfix(a, suf) -> "(" + compileExpr(ctx, a) + " " + suf + ")",
-    EFn(name, args) -> name + "(" + compileExprList(ctx, args, ", ") + ")",
+    EFn(name, args) -> {
+        let fnSql =
+            if (isSafeFnName(name)) name
+            else {
+                match cellGet(ctx.errCell) {
+                    None -> cellSet(ctx.errCell, Some(sqlErr(ErrSyntax, 0, 0, "invalid SQL function name in fnCall: '" + name + "'"))),
+                    Some(_) -> (),
+                };
+                "INVALID_FN"
+            };
+        fnSql + "(" + compileExprList(ctx, args, ", ") + ")"
+    },
     ECountAll -> "COUNT(*)",
     ECountDistinct(x) -> "COUNT(DISTINCT " + compileExpr(ctx, x) + ")",
     EAlias(inner, alias) -> compileExpr(ctx, inner) + " AS " + quoteIdent(ctx.dialect, alias),
@@ -528,12 +582,13 @@ def compileJoins(ctx: CompileCtx, js: List JoinClause): String = match js {
     },
 }
 
-/// Compile a `SelectQuery` into `(sql, params)` for `dialect`.
-pub def compileSelect(dialect: SqlDialect, q: SelectQuery): (String, List SqlVal) = {
+/// Compile a `SelectQuery` with validation (`Result (sql, params) SqlErr`).
+pub def compileSelectChecked(dialect: SqlDialect, q: SelectQuery): Result (String, List SqlVal) SqlErr = {
     let ctx = MkCompileCtx {
         dialect: dialect,
         paramsRev: cellNew(Nil),
         paramCount: cellNew(0),
+        errCell: cellNew(None),
     };
     let out = bufNew();
     bufPushStr(out, "SELECT ");
@@ -553,9 +608,9 @@ pub def compileSelect(dialect: SqlDialect, q: SelectQuery): (String, List SqlVal
         Some(w) -> { bufPushStr(out, " WHERE "); bufPushStr(out, compileExpr(ctx, w)) },
         None -> (),
     };
-    match q.groupCols {
+    match q.groupExprs {
         Nil -> (),
-        _ -> { bufPushStr(out, " GROUP BY "); bufPushStr(out, compileIdentList(dialect, q.groupCols, ", ")) },
+        _ -> { bufPushStr(out, " GROUP BY "); bufPushStr(out, compileExprList(ctx, q.groupExprs, ", ")) },
     };
     match q.havingExpr {
         Some(h) -> { bufPushStr(out, " HAVING "); bufPushStr(out, compileExpr(ctx, h)) },
@@ -565,109 +620,178 @@ pub def compileSelect(dialect: SqlDialect, q: SelectQuery): (String, List SqlVal
         Nil -> (),
         _ -> { bufPushStr(out, " ORDER BY "); bufPushStr(out, compileOrderList(ctx, q.orderItems)) },
     };
-    match q.limitOpt {
-        Some(lim) -> { bufPushStr(out, " LIMIT "); bufPushStr(out, intToStr(lim)) },
-        None -> (),
+    match (q.limitOpt, q.offsetOpt) {
+        (Some(lim), Some(off)) -> {
+            bufPushStr(out, " LIMIT ");
+            bufPushStr(out, intToStr(lim));
+            bufPushStr(out, " OFFSET ");
+            bufPushStr(out, intToStr(off))
+        },
+        (Some(lim), None) -> {
+            bufPushStr(out, " LIMIT ");
+            bufPushStr(out, intToStr(lim))
+        },
+        (None, Some(off)) -> {
+            if (dialect == DialectSqlite) bufPushStr(out, " LIMIT -1") else ();
+            bufPushStr(out, " OFFSET ");
+            bufPushStr(out, intToStr(off))
+        },
+        (None, None) -> (),
     };
-    match q.offsetOpt {
-        Some(off) -> { bufPushStr(out, " OFFSET "); bufPushStr(out, intToStr(off)) },
-        None -> (),
-    };
-    (bufToString(out), listRev(cellGet(ctx.paramsRev)))
+    match cellGet(ctx.errCell) {
+        Some(e) -> Err(e),
+        None -> Ok((bufToString(out), listRev(cellGet(ctx.paramsRev)))),
+    }
+}
+
+/// Compile a `SelectQuery` into `(sql, params)` for `dialect`.
+pub def compileSelect(dialect: SqlDialect, q: SelectQuery): (String, List SqlVal) =
+    match compileSelectChecked(dialect, q) {
+        Ok(res) -> res,
+        Err(_) -> ("", Nil),
+    }
+
+/// Compile an `InsertQuery` with validation (`Result (sql, params) SqlErr`).
+pub def compileInsertChecked(dialect: SqlDialect, iq: InsertQuery): Result (String, List SqlVal) SqlErr = {
+    let qtbl = quoteIdent(dialect, iq.table);
+    match iq.columns {
+        Nil -> match iq.conflictCols {
+            None -> Ok(("INSERT INTO " + qtbl + " DEFAULT VALUES", Nil)),
+            Some(_) -> Err(sqlErr(ErrSyntax, 0, 0, "ON CONFLICT / UPSERT requires explicit columns")),
+        },
+        _ -> {
+            let colsBuf = bufNew();
+            let valsBuf = bufNew();
+            let curC = cellNew(iq.columns);
+            let idx = cellNew(0);
+            while (match cellGet(curC) { Nil -> false, _ -> true }) {
+                match cellGet(curC) {
+                    Cons(cn, rest) -> {
+                        let i = cellGet(idx);
+                        if (i > 0) {
+                            bufPushStr(colsBuf, ", ");
+                            bufPushStr(valsBuf, ", ")
+                        } else ();
+                        bufPushStr(colsBuf, quoteIdent(dialect, cn));
+                        bufPushStr(valsBuf, renderPlaceholder(dialect, i + 1));
+                        cellSet(idx, i + 1);
+                        cellSet(curC, rest)
+                    },
+                    Nil -> (),
+                }
+            };
+
+            let conflictSqlRes: Result (String, String) SqlErr = match iq.conflictCols {
+                None -> Ok(("INSERT INTO ", "")),
+                Some(Nil) -> match iq.conflictUpdateCols {
+                    Nil ->
+                        if (dialect == DialectMysql) Ok(("INSERT IGNORE INTO ", ""))
+                        else Ok(("INSERT INTO ", " ON CONFLICT DO NOTHING")),
+                    _ -> Err(sqlErr(ErrSyntax, 0, 0, "ON CONFLICT DO UPDATE requires at least one conflict column")),
+                },
+                Some(cc) -> match iq.conflictUpdateCols {
+                    Nil ->
+                        if (dialect == DialectMysql) Ok(("INSERT IGNORE INTO ", ""))
+                        else Ok(("INSERT INTO ", " ON CONFLICT (" + compileIdentList(dialect, cc, ", ") + ") DO NOTHING")),
+                    ucs -> {
+                        let ub = bufNew();
+                        let curU = cellNew(ucs);
+                        let ui = cellNew(0);
+                        while (match cellGet(curU) { Nil -> false, _ -> true }) {
+                            match cellGet(curU) {
+                                Cons(u, rest) -> {
+                                    if (cellGet(ui) > 0) bufPushStr(ub, ", ") else ();
+                                    let qu = quoteIdent(dialect, u);
+                                    if (dialect == DialectMysql) {
+                                        bufPushStr(ub, qu + " = VALUES(" + qu + ")")
+                                    } else {
+                                        bufPushStr(ub, qu + " = excluded." + qu)
+                                    };
+                                    cellSet(ui, cellGet(ui) + 1);
+                                    cellSet(curU, rest)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        if (dialect == DialectMysql) {
+                            Ok(("INSERT INTO ", " ON DUPLICATE KEY UPDATE " + bufToString(ub)))
+                        } else {
+                            let cs = compileIdentList(dialect, cc, ", ");
+                            Ok(("INSERT INTO ", " ON CONFLICT (" + cs + ") DO UPDATE SET " + bufToString(ub)))
+                        }
+                    },
+                },
+            };
+
+            let (insKw, conflictSql) = conflictSqlRes?;
+            let sqlStr = insKw + qtbl
+                + " (" + bufToString(colsBuf) + ") VALUES (" + bufToString(valsBuf) + ")"
+                + conflictSql;
+            Ok((sqlStr, iq.valuesList))
+        },
+    }
 }
 
 /// Compile an `InsertQuery` into `(sql, params)` for `dialect`.
-pub def compileInsert(dialect: SqlDialect, iq: InsertQuery): (String, List SqlVal) = {
-    let colsBuf = bufNew();
-    let valsBuf = bufNew();
-    let curC = cellNew(iq.columns);
-    let idx = cellNew(0);
-    while (match cellGet(curC) { Nil -> false, _ -> true }) {
-        match cellGet(curC) {
-            Cons(cn, rest) -> {
-                let i = cellGet(idx);
-                if (i > 0) {
-                    bufPushStr(colsBuf, ", ");
-                    bufPushStr(valsBuf, ", ")
-                } else ();
-                bufPushStr(colsBuf, quoteIdent(dialect, cn));
-                bufPushStr(valsBuf, renderPlaceholder(dialect, i + 1));
-                cellSet(idx, i + 1);
-                cellSet(curC, rest)
-            },
-            Nil -> (),
-        }
-    };
-    let conflictSql = match iq.conflictCols {
-        None -> "",
-        Some(cc) -> {
-            let cs = compileIdentList(dialect, cc, ", ");
-            match iq.conflictUpdateCols {
-                Nil -> " ON CONFLICT (" + cs + ") DO NOTHING",
-                ucs -> {
-                    let ub = bufNew();
-                    let curU = cellNew(ucs);
-                    let ui = cellNew(0);
-                    while (match cellGet(curU) { Nil -> false, _ -> true }) {
-                        match cellGet(curU) {
-                            Cons(u, rest) -> {
-                                if (cellGet(ui) > 0) bufPushStr(ub, ", ") else ();
-                                let qu = quoteIdent(dialect, u);
-                                bufPushStr(ub, qu + " = excluded." + qu);
-                                cellSet(ui, cellGet(ui) + 1);
-                                cellSet(curU, rest)
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    " ON CONFLICT (" + cs + ") DO UPDATE SET " + bufToString(ub)
-                },
+pub def compileInsert(dialect: SqlDialect, iq: InsertQuery): (String, List SqlVal) =
+    match compileInsertChecked(dialect, iq) {
+        Ok(res) -> res,
+        Err(_) -> ("", Nil),
+    }
+
+/// Compile an `UpdateQuery` with validation (`Result (sql, params) SqlErr`).
+pub def compileUpdateChecked(dialect: SqlDialect, uq: UpdateQuery): Result (String, List SqlVal) SqlErr =
+    match uq.sets {
+        Nil -> Err(sqlErr(ErrSyntax, 0, 0, "UPDATE requires at least one SET column")),
+        _ -> {
+            let ctx = MkCompileCtx {
+                dialect: dialect,
+                paramsRev: cellNew(Nil),
+                paramCount: cellNew(0),
+                errCell: cellNew(None),
+            };
+            let out = bufNew();
+            bufPushStr(out, "UPDATE ");
+            bufPushStr(out, quoteIdent(dialect, uq.table));
+            bufPushStr(out, " SET ");
+            let cur = cellNew(uq.sets);
+            let idx = cellNew(0);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons((c, v), rest) -> {
+                        if (cellGet(idx) > 0) bufPushStr(out, ", ") else ();
+                        bufPushStr(out, quoteIdent(dialect, c) + " = " + nextPlaceholder(ctx, v));
+                        cellSet(idx, cellGet(idx) + 1);
+                        cellSet(cur, rest)
+                    },
+                    Nil -> (),
+                }
+            };
+            match uq.whereExpr {
+                Some(w) -> { bufPushStr(out, " WHERE "); bufPushStr(out, compileExpr(ctx, w)) },
+                None -> (),
+            };
+            match cellGet(ctx.errCell) {
+                Some(e) -> Err(e),
+                None -> Ok((bufToString(out), listRev(cellGet(ctx.paramsRev)))),
             }
         },
-    };
-    let sqlStr = "INSERT INTO " + quoteIdent(dialect, iq.table)
-        + " (" + bufToString(colsBuf) + ") VALUES (" + bufToString(valsBuf) + ")"
-        + conflictSql;
-    (sqlStr, iq.valuesList)
-}
+    }
 
 /// Compile an `UpdateQuery` into `(sql, params)` for `dialect`.
-pub def compileUpdate(dialect: SqlDialect, uq: UpdateQuery): (String, List SqlVal) = {
-    let ctx = MkCompileCtx {
-        dialect: dialect,
-        paramsRev: cellNew(Nil),
-        paramCount: cellNew(0),
-    };
-    let out = bufNew();
-    bufPushStr(out, "UPDATE ");
-    bufPushStr(out, quoteIdent(dialect, uq.table));
-    bufPushStr(out, " SET ");
-    let cur = cellNew(uq.sets);
-    let idx = cellNew(0);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons((c, v), rest) -> {
-                if (cellGet(idx) > 0) bufPushStr(out, ", ") else ();
-                bufPushStr(out, quoteIdent(dialect, c) + " = " + nextPlaceholder(ctx, v));
-                cellSet(idx, cellGet(idx) + 1);
-                cellSet(cur, rest)
-            },
-            Nil -> (),
-        }
-    };
-    match uq.whereExpr {
-        Some(w) -> { bufPushStr(out, " WHERE "); bufPushStr(out, compileExpr(ctx, w)) },
-        None -> (),
-    };
-    (bufToString(out), listRev(cellGet(ctx.paramsRev)))
-}
+pub def compileUpdate(dialect: SqlDialect, uq: UpdateQuery): (String, List SqlVal) =
+    match compileUpdateChecked(dialect, uq) {
+        Ok(res) -> res,
+        Err(_) -> ("", Nil),
+    }
 
-/// Compile a `DeleteQuery` into `(sql, params)` for `dialect`.
-pub def compileDelete(dialect: SqlDialect, dq: DeleteQuery): (String, List SqlVal) = {
+/// Compile a `DeleteQuery` with validation (`Result (sql, params) SqlErr`).
+pub def compileDeleteChecked(dialect: SqlDialect, dq: DeleteQuery): Result (String, List SqlVal) SqlErr = {
     let ctx = MkCompileCtx {
         dialect: dialect,
         paramsRev: cellNew(Nil),
         paramCount: cellNew(0),
+        errCell: cellNew(None),
     };
     let out = bufNew();
     bufPushStr(out, "DELETE FROM ");
@@ -676,49 +800,59 @@ pub def compileDelete(dialect: SqlDialect, dq: DeleteQuery): (String, List SqlVa
         Some(w) -> { bufPushStr(out, " WHERE "); bufPushStr(out, compileExpr(ctx, w)) },
         None -> (),
     };
-    (bufToString(out), listRev(cellGet(ctx.paramsRev)))
+    match cellGet(ctx.errCell) {
+        Some(e) -> Err(e),
+        None -> Ok((bufToString(out), listRev(cellGet(ctx.paramsRev)))),
+    }
 }
+
+/// Compile a `DeleteQuery` into `(sql, params)` for `dialect`.
+pub def compileDelete(dialect: SqlDialect, dq: DeleteQuery): (String, List SqlVal) =
+    match compileDeleteChecked(dialect, dq) {
+        Ok(res) -> res,
+        Err(_) -> ("", Nil),
+    }
 
 // ---- Generic Execution over `SqlConn` ----
 
 /// Run a `SelectQuery` and return raw `SqlRows`.
 pub def runSelectRows(conn, q: SelectQuery): forall c. (SqlConn c) => (c, SelectQuery) -> Result SqlRows SqlErr = {
-    let (sqlStr, params) = compileSelect(dbDialect(conn), q);
+    let (sqlStr, params) = compileSelectChecked(dbDialect(conn), q)?;
     dbQuery(conn, sqlStr, params)
 }
 
 /// Run a `SelectQuery` and decode every row with `dec`.
 pub def runSelect(conn, q: SelectQuery, dec: RowDecoder a): forall c a. (SqlConn c) => (c, SelectQuery, RowDecoder a) -> Result (List a) SqlErr = {
-    let (sqlStr, params) = compileSelect(dbDialect(conn), q);
+    let (sqlStr, params) = compileSelectChecked(dbDialect(conn), q)?;
     queryAs(conn, sqlStr, params, dec)
 }
 
 /// Run a `SelectQuery` expecting exactly 1 row.
 pub def runSelectOne(conn, q: SelectQuery, dec: RowDecoder a): forall c a. (SqlConn c) => (c, SelectQuery, RowDecoder a) -> Result a SqlErr = {
-    let (sqlStr, params) = compileSelect(dbDialect(conn), q);
+    let (sqlStr, params) = compileSelectChecked(dbDialect(conn), q)?;
     queryOne(conn, sqlStr, params, dec)
 }
 
 /// Run a `SelectQuery` expecting 0 or 1 row.
 pub def runSelectOneOpt(conn, q: SelectQuery, dec: RowDecoder a): forall c a. (SqlConn c) => (c, SelectQuery, RowDecoder a) -> Result (Option a) SqlErr = {
-    let (sqlStr, params) = compileSelect(dbDialect(conn), q);
+    let (sqlStr, params) = compileSelectChecked(dbDialect(conn), q)?;
     queryOneOpt(conn, sqlStr, params, dec)
 }
 
 /// Run an `InsertQuery`.
 pub def runInsert(conn, iq: InsertQuery): forall c. (SqlConn c) => (c, InsertQuery) -> Result Int64 SqlErr = {
-    let (sqlStr, params) = compileInsert(dbDialect(conn), iq);
+    let (sqlStr, params) = compileInsertChecked(dbDialect(conn), iq)?;
     dbExec(conn, sqlStr, params)
 }
 
 /// Run an `UpdateQuery`.
 pub def runUpdate(conn, uq: UpdateQuery): forall c. (SqlConn c) => (c, UpdateQuery) -> Result Int64 SqlErr = {
-    let (sqlStr, params) = compileUpdate(dbDialect(conn), uq);
+    let (sqlStr, params) = compileUpdateChecked(dbDialect(conn), uq)?;
     dbExec(conn, sqlStr, params)
 }
 
 /// Run a `DeleteQuery`.
 pub def runDelete(conn, dq: DeleteQuery): forall c. (SqlConn c) => (c, DeleteQuery) -> Result Int64 SqlErr = {
-    let (sqlStr, params) = compileDelete(dbDialect(conn), dq);
+    let (sqlStr, params) = compileDeleteChecked(dbDialect(conn), dq)?;
     dbExec(conn, sqlStr, params)
 }

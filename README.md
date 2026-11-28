@@ -12,8 +12,14 @@ Database-agnostic, pure-Geisha SQL abstractions (`sql` v0.1.0) with zero externa
 
 ## Verification
 
+(`src/sql.gsa` re-exports `sql.value`, `sql.row`, and `sql.conn` via `pub open`; inspect individual submodules directly with `geisha doc`.)
+
 ```sh
 geisha check
-geisha doc sql
+geisha doc sql.value
+geisha doc sql.row
+geisha doc sql.conn
+geisha doc sql.dsl
+geisha doc sql.migrate
 geisha test
 ```

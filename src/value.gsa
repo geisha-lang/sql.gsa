@@ -63,7 +63,8 @@ pub def bytesFromStr(s: String): SqlBytes = {
     MkSqlBytes(arrayFreeze(arr))
 }
 
-/// Decode `SqlBytes` into a `String` (stopping only if caller treats it as text; copies exact byte length).
+/// Decode `SqlBytes` into a `String` (for UTF-8 NUL-free payloads; on `native`, Geisha `String` is NUL-terminated so any embedded `\0` byte truncates).
+/// Use `SqlBytes` / `SqlBlob` for arbitrary binary data.
 pub def bytesToStr(bs: SqlBytes): String = match bs {
     MkSqlBytes(ia) -> {
         let n = immArrayLen(ia);
@@ -362,10 +363,25 @@ pub instance FromSql Int {
     }
 }
 
+def i64ToFloat(n: Int64): Float = {
+    let minI64 = intToI64(1) << 63;
+    if (n == minI64) {
+        0.0 - 9223372036854775808.0
+    } else if (n < intToI64(0)) {
+        0.0 - i64ToFloat(intToI64(0) - n)
+    } else {
+        let mask21 = intToI64(2097151);
+        let lo = i64ToInt(n & mask21);
+        let mid = i64ToInt((n >>> 21) & mask21);
+        let hi = i64ToInt(n >>> 42);
+        (intToFloat(hi) * 4398046511104.0) + (intToFloat(mid) * 2097152.0) + intToFloat(lo)
+    }
+}
+
 pub instance FromSql Float {
     def fromSql(v) = match v {
         SqlFloat(x) -> Ok(x),
-        SqlInt(n) -> Ok(intToFloat(i64ToInt(n))),
+        SqlInt(n) -> Ok(i64ToFloat(n)),
         SqlNull -> Err(sqlErr(ErrNullValue, 0, 0, "expected Float, got NULL")),
         _ -> Err(sqlErr(ErrTypeMismatch, 0, 0, "expected Float, got " + sqlValTypeName(v))),
     }

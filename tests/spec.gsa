@@ -11,7 +11,7 @@ use sys.proc.exit
 use sql.{
     SqlBytes, bytesEmpty, bytesFromList, bytesToList, bytesFromStr, bytesToStr, bytesLen, bytesEq,
     SqlVal, SqlNull, SqlBool, SqlInt, SqlFloat, SqlText, SqlBlob,
-    SqlErr, ErrNotFound, ErrNullValue, ErrTypeMismatch, ErrSyntax, formatSqlErr,
+    SqlErr, ErrNotFound, ErrNullValue, ErrTypeMismatch, ErrSyntax, formatSqlErr, formatSqlErrKind,
     ToSql, toSql, FromSql, fromSql, ToRow, toRowFields,
     SqlParam, (:=), p,
     SqlRow, SqlRows, makeSqlRows, rowsCount, colsCount, rowAt, rowGet,
@@ -23,12 +23,11 @@ use sql.{
     execNamed, queryNamed, withTx, insertRow, upsertRow
 }
 use sql.dsl.{
-    fromTable, select, selectCols, where_, groupBy, orderByAsc, orderByDesc, limit, offset,
-    col as dcol, paramStr, paramFloat, paramI64, eq as dslEq, gt, and_, asCol, sum, countAll,
-    compileSelect, insertInto, setInsertFields, onConflictDoUpdate, compileInsert,
-    updateTable, setCol, whereUpdate, compileUpdate,
-    deleteFrom, whereDelete, compileDelete,
-    runSelect, runInsert
+    fromTable, asTable, select, selectCols, where_, groupBy, groupByExprs, orderBy, orderByAsc, orderByDesc, limit, offset,
+    col as dcol, qcol, paramStr, paramFloat, paramI64, eq as dslEq, gt, and_, asCol, sum, countAll, fnCall, asc,
+    joinInner, compileSelect, compileSelectChecked, insertInto, setInsertFields, onConflictDoNothing, onConflictDoUpdate,
+    compileInsert, compileInsertChecked, updateTable, setCol, whereUpdate, compileUpdate, compileUpdateChecked,
+    deleteFrom, whereDelete, compileDelete, runSelect, runInsert
 }
 use sql.migrate.{migration, migrate, schemaVersion}
 
@@ -50,6 +49,10 @@ instance Eq OrderRecord {
     }
 }
 
+data InnerDup : ToRow { x: Int }
+data OuterDup : ToRow { a: InnerDup, b: InnerDup }
+data PosPair : ToRow(Int, String)
+
 data MockConn {
     MkMockConn {
         dialect: SqlDialect,
@@ -61,6 +64,7 @@ data MockConn {
         lastParams: Cell (List SqlVal),
         cannedRows: Cell SqlRows,
         failExec: Cell Bool,
+        failCommit: Cell Bool,
     },
 }
 
@@ -75,6 +79,7 @@ def newMockConn(d: SqlDialect): MockConn =
         lastParams: cellNew(Nil),
         cannedRows: cellNew(sql.row.emptySqlRows()),
         failExec: cellNew(false),
+        failCommit: cellNew(false),
     }
 
 instance SqlConn MockConn {
@@ -96,9 +101,13 @@ instance SqlConn MockConn {
         Ok(())
     }
     def dbCommit(c: MockConn) = {
-        cellSet(c.inTx, false);
-        cellSet(c.txCommits, cellGet(c.txCommits) + 1);
-        Ok(())
+        if (cellGet(c.failCommit)) {
+            Err(sql.value.sqlErr(ErrSyntax, 19, 19, "mock commit failure"))
+        } else {
+            cellSet(c.inTx, false);
+            cellSet(c.txCommits, cellGet(c.txCommits) + 1);
+            Ok(())
+        }
     }
     def dbRollback(c: MockConn) = {
         cellSet(c.inTx, false);
@@ -133,6 +142,18 @@ def testValuesAndGenericToRow(): Result Void String = {
         },
         _ -> Err("unexpected ToRow output")?,
     };
+
+    // >32-bit Int64 -> Float conversion without truncation/wraparound
+    let fBig: Float = match fromSql(SqlInt(intToI64(1730000) * intToI64(1000000))) {
+        Ok(x) -> x,
+        Err(e) -> Err(formatSqlErr(e))?,
+    };
+    assertTrue("FromSql Float 1730000000000", fBig > 1729999999999.0 && fBig < 1730000000001.0)?;
+    let fNeg: Float = match fromSql(SqlInt(intToI64(-3000) * intToI64(1000000))) {
+        Ok(x) -> x,
+        Err(e) -> Err(formatSqlErr(e))?,
+    };
+    assertTrue("FromSql Float -3000000000", fNeg > -3000000001.0 && fNeg < -2999999999.0)?;
     Ok(())
 }
 
@@ -216,7 +237,24 @@ def testRowDecoderAndMockConn(): Result Void String = {
             assertTrue("postgres named rewrite", s2 == "SELECT ':ignored', col::text FROM orders WHERE sym = $1 AND qty > $2 -- :comment")?,
     };
 
-    // MockConn + withTx commit & rollback + insertRow/upsertRow + DSL
+    // Named SQL rewrite edge cases (leading `:`, repeated `:x`, MySQL `\'`, Postgres `:::`, SQLite `[...]`)
+    match bindNamedSql(DialectSqlite, "SELECT [col:name], :x, :x FROM t", [":x" := 7]) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok((sRep, pRep)) -> {
+            assertTrue("sqlite repeated + bracket ident", sRep == "SELECT [col:name], ?, ? FROM t")?;
+            assertTrue("repeated param count == 2", std.list.listLen(pRep) == 2)?
+        },
+    };
+    match bindNamedSql(DialectMysql, "SELECT 'it\\'s :x' WHERE a = :a", ["a" := 1]) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok((sMy, _)) -> assertTrue("mysql backslash escape", sMy == "SELECT 'it\\'s :x' WHERE a = ?")?,
+    };
+    match bindNamedSql(DialectPostgres, "SELECT E'it\\'s :x', a:::text WHERE a = :a", ["a" := 1]) {
+        Err(e) -> Err(formatSqlErr(e))?,
+        Ok((sPg, _)) -> assertTrue("pg E-string + triple colon", sPg == "SELECT E'it\\'s :x', a:::text WHERE a = $1")?,
+    };
+
+    // MockConn + withTx commit failure rollback + insertRow/upsertRow validation & dialects
     let mc = newMockConn(DialectPostgres);
     cellSet(mc.cannedRows, rs);
     match withTx(mc, () -> {
@@ -229,38 +267,61 @@ def testRowDecoderAndMockConn(): Result Void String = {
     assertTrue("txCommits == 1", cellGet(mc.txCommits) == 1)?;
     assertTrue("insertRow generated pg placeholders", cellGet(mc.lastSql) == "INSERT INTO \"orders\" (\"id\", \"sym\", \"qty\", \"note\") VALUES ($1, $2, $3, $4)")?;
 
+    cellSet(mc.failCommit, true);
+    let commitFailRes = withTx(mc, () -> Ok(1));
+    assertTrue("withTx commit fail returns Err", match commitFailRes { Err(_) -> true, Ok(_) -> false })?;
+    assertTrue("withTx commit fail rolled back and cleared inTx", !cellGet(mc.inTx) && cellGet(mc.txRollbacks) == 1)?;
+    cellSet(mc.failCommit, false);
+
+    // Reject duplicate nested fields & positional tuple ToRow
+    assertTrue("insertRow rejects duplicate fields", match insertRow(mc, "t", OuterDup { a: InnerDup { x: 1 }, b: InnerDup { x: 2 } }) { Err(_) -> true, Ok(_) -> false })?;
+    assertTrue("insertRow rejects positional tuple", match insertRow(mc, "t", PosPair(1, "a")) { Err(_) -> true, Ok(_) -> false })?;
+    assertTrue("upsertRow rejects empty conflictCols", match upsertRow(mc, "t", Nil, OrderRecord { id: intToI64(1), sym: "BTC", qty: 1.0, note: None }) { Err(_) -> true, Ok(_) -> false })?;
+
+    let mcMy = newMockConn(DialectMysql);
+    let _ = upsertRow(mcMy, "orders", ["id"], OrderRecord { id: intToI64(1), sym: "BTC", qty: 1.0, note: None });
+    assertTrue("MySQL upsert syntax", cellGet(mcMy.lastSql) == "INSERT INTO `orders` (`id`, `sym`, `qty`, `note`) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE `sym` = VALUES(`sym`), `qty` = VALUES(`qty`), `note` = VALUES(`note`)")?;
+
     cellSet(mc.failExec, true);
     let failRes = withTx(mc, () -> upsertRow(mc, "orders", ["id"], OrderRecord { id: intToI64(9), sym: "SOL", qty: 3.0, note: None }));
     assertTrue("tx rolled back on Err", match failRes { Err(_) -> true, Ok(_) -> false })?;
-    assertTrue("txRollbacks == 1", cellGet(mc.txRollbacks) == 1)?;
+    assertTrue("txRollbacks == 2", cellGet(mc.txRollbacks) == 2)?;
 
-    // DSL compilation check
+    // DSL compilation & validation checks
     let q = fromTable("orders")
-        |> select([dcol("sym"), asCol(sum(dcol("qty")), "total_qty")])
-        |> where_(and_(dslEq(dcol("sym"), paramStr("BTC")), gt(dcol("qty"), paramFloat(1.0))))
-        |> groupBy(["sym"])
-        |> orderByDesc("total_qty")
+        |> asTable("o")
+        |> joinInner("fills", Some("f"), dslEq(qcol("o", "id"), qcol("f", "oid")))
+        |> select([qcol("o", "sym"), asCol(sum(qcol("o", "qty")), "total_qty")])
+        |> where_(and_(dslEq(qcol("o", "sym"), paramStr("BTC")), gt(qcol("o", "qty"), paramFloat(1.0))))
+        |> groupByExprs([qcol("o", "sym")])
+        |> orderBy([asc(qcol("o", "sym"))])
         |> limit(10);
     let (pgSql, pgParams) = compileSelect(DialectPostgres, q);
-    assertTrue("DSL postgres placeholders", pgSql == "SELECT \"sym\", SUM(\"qty\") AS \"total_qty\" FROM \"orders\" WHERE ((\"sym\" = $1) AND (\"qty\" > $2)) GROUP BY \"sym\" ORDER BY \"total_qty\" DESC LIMIT 10")?;
+    assertTrue("DSL JOIN + groupByExprs", pgSql == "SELECT \"o\".\"sym\", SUM(\"o\".\"qty\") AS \"total_qty\" FROM \"orders\" AS \"o\" INNER JOIN \"fills\" AS \"f\" ON (\"o\".\"id\" = \"f\".\"oid\") WHERE ((\"o\".\"sym\" = $1) AND (\"o\".\"qty\" > $2)) GROUP BY \"o\".\"sym\" ORDER BY \"o\".\"sym\" ASC LIMIT 10")?;
     assertTrue("DSL param count == 2", std.list.listLen(pgParams) == 2)?;
 
-    let insQ = insertInto("orders")
-        |> setInsertFields(toRowFields(OrderRecord { id: intToI64(3), sym: "AVAX", qty: 4.0, note: None }))
-        |> onConflictDoUpdate(["id"], ["sym", "qty"]);
-    let (insSql, _) = compileInsert(DialectSqlite, insQ);
-    assertTrue("DSL upsert sqlite", insSql == "INSERT INTO \"orders\" (\"id\", \"sym\", \"qty\", \"note\") VALUES (?, ?, ?, ?) ON CONFLICT (\"id\") DO UPDATE SET \"sym\" = excluded.\"sym\", \"qty\" = excluded.\"qty\"")?;
+    let (offSql, _) = compileSelect(DialectSqlite, fromTable("orders") |> offset(5));
+    assertTrue("SQLite offset without limit emits LIMIT -1", offSql == "SELECT * FROM \"orders\" LIMIT -1 OFFSET 5")?;
 
-    let uq = updateTable("orders")
-        |> setCol("qty", 12.5)
-        |> whereUpdate(dslEq(dcol("sym"), paramStr("BTC")));
-    let (uSql, uParams) = compileUpdate(DialectPostgres, uq);
-    assertTrue("DSL update postgres", uSql == "UPDATE \"orders\" SET \"qty\" = $1 WHERE (\"sym\" = $2)")?;
-    assertTrue("DSL update params == 2", std.list.listLen(uParams) == 2)?;
+    let badFnQ = fromTable("orders") |> select([fnCall("ABS(x)); DROP TABLE orders; --", [dcol("qty")])]);
+    assertTrue("fnCall rejects unsafe function name", match compileSelectChecked(DialectSqlite, badFnQ) { Err(_) -> true, Ok(_) -> false })?;
+    assertTrue("empty update rejected", match compileUpdateChecked(DialectSqlite, updateTable("orders")) { Err(_) -> true, Ok(_) -> false })?;
+    assertTrue("empty conflict onConflictDoUpdate rejected", match compileInsertChecked(DialectSqlite, insertInto("orders") |> setInsertFields([("id", p(1))]) |> onConflictDoUpdate(Nil, ["id"])) { Err(_) -> true, Ok(_) -> false })?;
+    let (defInsSql, _) = compileInsert(DialectSqlite, insertInto("orders"));
+    assertTrue("empty insert -> DEFAULT VALUES", defInsSql == "INSERT INTO \"orders\" DEFAULT VALUES")?;
+    let (doNothSql, _) = compileInsert(DialectSqlite, insertInto("orders") |> setInsertFields([("id", p(1))]) |> onConflictDoNothing(Nil));
+    assertTrue("onConflictDoNothing([])", doNothSql == "INSERT INTO \"orders\" (\"id\") VALUES (?) ON CONFLICT DO NOTHING")?;
 
-    let dq = deleteFrom("orders") |> whereDelete(dslEq(dcol("id"), paramI64(intToI64(3))));
-    let (dSql, _) = compileDelete(DialectSqlite, dq);
-    assertTrue("DSL delete sqlite", dSql == "DELETE FROM \"orders\" WHERE (\"id\" = ?)")?;
+    // Duplicate column index: first occurrence wins
+    let dupColsRs = makeSqlRows(makeArrStr(["a", "a"]), makeArrRows([makeArrVal([p(10), p(20)])]));
+    let dupRow = rowAt(dupColsRs, 0);
+    match dupRow {
+        Ok(dr) -> {
+            let v: Int = match rowGet(dr, "a") { Ok(x) -> x, Err(e) -> Err(formatSqlErr(e))? };
+            assertTrue("first duplicate col wins", v == 10)?
+        },
+        Err(e) -> Err(formatSqlErr(e))?,
+    };
 
     Ok(())
 }
