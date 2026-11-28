@@ -76,5 +76,6 @@ jobs:
           geisha check
           geisha verify
           geisha verify --pkg sql=src src/migrate.gsa
+          geisha verify --pkg sql=src --src-root src tests/spec.gsa
           geisha doc sql >/dev/null
           geisha test

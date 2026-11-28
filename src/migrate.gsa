@@ -53,16 +53,46 @@ def loadAppliedMigrations(conn): forall c. (SqlConn c) => c -> Result (StrMap St
     let maxVer = cellNew(intToI64(0));
     let n = rowsCount(rs);
     let i = cellNew(0);
-    while (cellGet(i) < n) {
+    let hasErr = cellNew(false);
+    let errCell: Cell (Option SqlErr) = cellNew(None);
+    while (cellGet(i) < n && !cellGet(hasErr))
+        invariant cellGet(i) >= 0 && cellGet(i) <= n
+    {
         let idx = cellGet(i);
-        let row = rowAt(rs, idx)?;
-        let v: Int64 = rowGetAt(row, 0)?;
-        let nm: String = rowGetAt(row, 1)?;
-        strMapInsert(map, i64ToStr(v), nm);
-        if (v > cellGet(maxVer)) cellSet(maxVer, v) else ();
+        match rowAt(rs, idx) {
+            Err(e) -> {
+                cellSet(hasErr, true);
+                cellSet(errCell, Some(e))
+            },
+            Ok(row) -> {
+                let vRes: Result Int64 SqlErr = rowGetAt(row, 0);
+                match vRes {
+                    Err(e) -> {
+                        cellSet(hasErr, true);
+                        cellSet(errCell, Some(e))
+                    },
+                    Ok(v) -> {
+                        let nmRes: Result String SqlErr = rowGetAt(row, 1);
+                        match nmRes {
+                            Err(e) -> {
+                                cellSet(hasErr, true);
+                                cellSet(errCell, Some(e))
+                            },
+                            Ok(nm) -> {
+                                strMapInsert(map, i64ToStr(v), nm);
+                                if (v > cellGet(maxVer)) cellSet(maxVer, v) else ()
+                            },
+                        }
+                    },
+                }
+            },
+        };
         cellSet(i, idx + 1)
     };
-    Ok((map, cellGet(maxVer)))
+    match cellGet(errCell) {
+        Some(e) -> Err(e),
+        None -> Ok((map, cellGet(maxVer))),
+    }
 }
 
 verified def validateAscending(ms: List Migration, prev: Int): Result Void SqlErr
