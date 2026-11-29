@@ -18,8 +18,9 @@ pub data Migration {
 }
 
 /// Construct a `Migration`.
-pub def migration(version: Int, name: String, statements: List String): Migration =
-    MkMigration { version: version, name: name, statements: statements }
+pub verified def migration(version: Int, name: String, statements: List String): Migration
+    ensures r -> r.version == version
+= MkMigration { version: version, name: name, statements: statements }
 
 def ensureMigrationsTable(conn): forall c. (SqlConn c) => c -> Result Void SqlErr = {
     let _ = execSimple(
@@ -29,7 +30,7 @@ def ensureMigrationsTable(conn): forall c. (SqlConn c) => c -> Result Void SqlEr
     Ok(())
 }
 
-def isMissingMigrationTableErr(e: SqlErr): Bool =
+verified def isMissingMigrationTableErr(e: SqlErr): Bool =
     strContains(e.message, "no such table")
     || strContains(e.message, "does not exist")
     || strContains(e.message, "doesn't exist")
@@ -52,19 +53,51 @@ def loadAppliedMigrations(conn): forall c. (SqlConn c) => c -> Result (StrMap St
     let maxVer = cellNew(intToI64(0));
     let n = rowsCount(rs);
     let i = cellNew(0);
-    while (cellGet(i) < n) {
+    let hasErr = cellNew(false);
+    let errCell: Cell (Option SqlErr) = cellNew(None);
+    while (cellGet(i) < n && !cellGet(hasErr))
+        invariant cellGet(i) >= 0 && cellGet(i) <= n
+    {
         let idx = cellGet(i);
-        let row = rowAt(rs, idx)?;
-        let v: Int64 = rowGetAt(row, 0)?;
-        let nm: String = rowGetAt(row, 1)?;
-        strMapInsert(map, i64ToStr(v), nm);
-        if (v > cellGet(maxVer)) cellSet(maxVer, v) else ();
+        match rowAt(rs, idx) {
+            Err(e) -> {
+                cellSet(hasErr, true);
+                cellSet(errCell, Some(e))
+            },
+            Ok(row) -> {
+                let vRes: Result Int64 SqlErr = rowGetAt(row, 0);
+                match vRes {
+                    Err(e) -> {
+                        cellSet(hasErr, true);
+                        cellSet(errCell, Some(e))
+                    },
+                    Ok(v) -> {
+                        let nmRes: Result String SqlErr = rowGetAt(row, 1);
+                        match nmRes {
+                            Err(e) -> {
+                                cellSet(hasErr, true);
+                                cellSet(errCell, Some(e))
+                            },
+                            Ok(nm) -> {
+                                strMapInsert(map, i64ToStr(v), nm);
+                                if (v > cellGet(maxVer)) cellSet(maxVer, v) else ()
+                            },
+                        }
+                    },
+                }
+            },
+        };
         cellSet(i, idx + 1)
     };
-    Ok((map, cellGet(maxVer)))
+    match cellGet(errCell) {
+        Some(e) -> Err(e),
+        None -> Ok((map, cellGet(maxVer))),
+    }
 }
 
-def validateAscending(ms: List Migration, prev: Int): Result Void SqlErr = match ms {
+verified def validateAscending(ms: List Migration, prev: Int): Result Void SqlErr
+    requires prev >= 0
+= match ms {
     Nil -> Ok(()),
     Cons(m, rest) ->
         if (m.version <= 0) {
