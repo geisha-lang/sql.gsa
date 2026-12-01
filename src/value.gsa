@@ -50,7 +50,7 @@ verified def iaToStr(ia: ImmArray Int): String = {
 
 verified def iaToPtr(ia: ImmArray Int): (Ptr, Int) = {
     let n = immArrayLen(ia);
-    if (n <= 0) (ptrNull(), 0)
+    if (n <= 0) (ptrAllocBytes(1), 0)
     else {
         let buf = ptrAllocBytes(n);
         let i = cellNew(0);
@@ -142,12 +142,11 @@ pub verified def bytesToStr(bs: SqlBytes): String = match bs {
     MkSqlBytes(ia) -> iaToStr(ia),
 }
 
-/// Construct `SqlBytes` by copying `len` bytes from a raw C pointer (`native`/`wasm32`).
+/// Construct `SqlBytes` by copying `len` bytes from a non-null raw C pointer (`native`/`wasm32`).
 pub verified def bytesFromPtr(p: Ptr, len: Int): SqlBytes
     ensures r -> bytesLen(r) >= 0
 =
     if (len <= 0) bytesEmpty()
-    else if (ptrIsNull(p)) bytesEmpty()
     else {
         let arr = arrayNew(len, 0);
         let i = cellNew(0);
@@ -161,7 +160,8 @@ pub verified def bytesFromPtr(p: Ptr, len: Int): SqlBytes
         MkSqlBytes(arrayFreeze(arr))
     }
 
-/// Copy `SqlBytes` into a fresh GC-managed raw byte buffer (`Ptr`, `len` bytes). Returns `ptrNull` when empty.
+/// Copy `SqlBytes` into a fresh GC-managed non-null raw byte buffer (`Ptr`, `len` bytes).
+/// When empty, returns a 1-byte GC-managed sentinel buffer paired with length `0`.
 pub verified def bytesToPtr(bs: SqlBytes): (Ptr, Int) = match bs {
     MkSqlBytes(ia) -> iaToPtr(ia),
 }
