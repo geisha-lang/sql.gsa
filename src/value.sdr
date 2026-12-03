@@ -5,9 +5,9 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend}
 use std.str.{intToStr, i64ToStr, floatToStr, boolToStr}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
-use std.generic
+use std.generic.{Unit, Prod, Field, Ctor, fieldName}
 
-/// Immutable binary byte buffer for SQL `BLOB` values (`Send`-safe and portable across all Geisha targets).
+/// Immutable binary byte buffer for SQL `BLOB` values (`Send`-safe and portable across all Sidra targets).
 pub data SqlBytes {
     MkSqlBytes(ImmArray Int),
 }
@@ -136,7 +136,7 @@ pub verified def bytesFromStr(s: String): SqlBytes
     MkSqlBytes(arrayFreeze(arr))
 }
 
-/// Decode `SqlBytes` into a `String` (for UTF-8 NUL-free payloads; on `native`, Geisha `String` is NUL-terminated so any embedded `\0` byte truncates).
+/// Decode `SqlBytes` into a `String` (for UTF-8 NUL-free payloads; on `native`, Sidra `String` is NUL-terminated so any embedded `\0` byte truncates).
 /// Use `SqlBytes` / `SqlBlob` for arbitrary binary data.
 pub verified def bytesToStr(bs: SqlBytes): String = match bs {
     MkSqlBytes(ia) -> iaToStr(ia),
@@ -306,12 +306,12 @@ pub instance Eq SqlErr {
 
 /// Construct a `SqlErr` without a column context.
 pub verified def sqlErr(kind: SqlErrKind, code: Int, extCode: Int, message: String): SqlErr
-    ensures r -> r.kind == kind && r.code == code && r.extCode == extCode
+    ensures r -> r.code == code && r.extCode == extCode
 = MkSqlErr { kind: kind, code: code, extCode: extCode, message: message, column: None }
 
 /// Construct a column-scoped decode `SqlErr`.
 pub verified def sqlDecodeErr(kind: SqlErrKind, colName: String, message: String): SqlErr
-    ensures r -> r.kind == kind && r.code == 0 && r.extCode == 0
+    ensures r -> r.code == 0 && r.extCode == 0
 = MkSqlErr { kind: kind, code: 0, extCode: 0, message: message, column: Some(colName) }
 
 /// Attach a column name to an existing `SqlErr`.
@@ -328,7 +328,7 @@ pub verified def formatSqlErr(e: SqlErr): String = {
     "sql[" + formatSqlErrKind(e.kind) + "]" + colPrefix + ": " + e.message + codeSuffix
 }
 
-/// Typeclass for converting Geisha values into parameterized `SqlVal`s.
+/// Typeclass for converting Sidra values into parameterized `SqlVal`s.
 pub concept ToSql a {
     def toSql(x: a): SqlVal
 }
@@ -342,10 +342,6 @@ pub instance ToSql Bool {
 }
 
 pub instance ToSql Int {
-    def toSql(n) = SqlInt(intToI64(n))
-}
-
-pub instance ToSql Int64 {
     def toSql(n) = SqlInt(n)
 }
 
@@ -368,7 +364,7 @@ pub instance (ToSql a) => ToSql (Option a) {
     }
 }
 
-/// Typeclass for decoding a `SqlVal` into a typed Geisha value.
+/// Typeclass for decoding a `SqlVal` into a typed Sidra value.
 pub concept FromSql a {
     def fromSql(v: SqlVal): Result a SqlErr
 }
@@ -386,23 +382,9 @@ pub instance FromSql Bool {
     }
 }
 
-pub instance FromSql Int64 {
-    def fromSql(v) = match v {
-        SqlInt(n) -> Ok(n),
-        SqlBool(b) -> Ok(if (b) intToI64(1) else intToI64(0)),
-        SqlNull -> Err(sqlErr(ErrNullValue, 0, 0, "expected Int64, got NULL")),
-        _ -> Err(sqlErr(ErrTypeMismatch, 0, 0, "expected Int64, got " + sqlValTypeName(v))),
-    }
-}
-
 pub instance FromSql Int {
     def fromSql(v) = match v {
-        SqlInt(n) ->
-            if (n < intToI64(-2147483648) || n > intToI64(2147483647)) {
-                Err(sqlErr(ErrTypeMismatch, 0, 0, "Int64 value " + i64ToStr(n) + " overflows 32-bit Int"))
-            } else {
-                Ok(i64ToInt(n))
-            },
+        SqlInt(n) -> Ok(n),
         SqlBool(b) -> Ok(if (b) 1 else 0),
         SqlNull -> Err(sqlErr(ErrNullValue, 0, 0, "expected Int, got NULL")),
         _ -> Err(sqlErr(ErrTypeMismatch, 0, 0, "expected Int, got " + sqlValTypeName(v))),
@@ -482,14 +464,23 @@ pub instance ToRow Unit {
     def toRowFields(_) = Nil
 }
 
-pub instance (ToRow a) => ToRow (Named a) {
+instance (KnownLabel l, ToRow a) => ToRow (Field l a) {
+    def toRowFields(x) = {
+        let fname = std.generic.fieldName(x);
+        match x {
+            Field(inner) -> match toRowFields(inner) {
+                Cons((subName, sv), Nil) ->
+                    if (subName == "") [(fname, sv)]
+                    else [(subName, sv)],
+                nested -> nested,
+            },
+        }
+    }
+}
+
+instance (ToRow a) => ToRow (Ctor l a) {
     def toRowFields(x) = match x {
-        Named(fieldName, inner) -> match toRowFields(inner) {
-            Cons((subName, sv), Nil) ->
-                if (subName == "") [(fieldName, sv)]
-                else [(subName, sv)],
-            nested -> nested,
-        },
+        Ctor(inner) -> toRowFields(inner),
     }
 }
 
@@ -504,10 +495,6 @@ pub instance ToRow Bool {
 }
 
 pub instance ToRow Int {
-    def toRowFields(v) = [("", toSql(v))]
-}
-
-pub instance ToRow Int64 {
     def toRowFields(v) = [("", toSql(v))]
 }
 

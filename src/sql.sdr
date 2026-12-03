@@ -7,6 +7,6 @@
 /// - `sql.dsl`: Parameterized pipeline `SelectQuery` / `InsertQuery` / `UpdateQuery` / `DeleteQuery`
 /// - `sql.migrate`: Versioned schema `Migration` & `migrate`
 
-pub open sql.value
-pub open sql.row
-pub open sql.conn
+pub use sql.value.*
+pub use sql.row.*
+pub use sql.conn.*

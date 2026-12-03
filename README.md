@@ -1,6 +1,6 @@
-# sql.gsa
+# sql.sdr
 
-Database-agnostic, pure-Geisha SQL abstractions (`sql` v0.1.0) with zero external dependencies across `native`, `wasm32`, `wasm-gc`, `js`, and `ios`.
+Database-agnostic, pure-Sidra SQL abstractions (`sql` v0.1.0) with zero external dependencies across `native`, `wasm32`, `wasm-gc`, `js`, and `ios`.
 
 ## Modules
 
@@ -12,14 +12,14 @@ Database-agnostic, pure-Geisha SQL abstractions (`sql` v0.1.0) with zero externa
 
 ## Verification
 
-(`src/sql.gsa` re-exports `sql.value`, `sql.row`, and `sql.conn` via `pub open`; inspect individual submodules directly with `geisha doc`.)
+(`src/sql.sdr` re-exports `sql.value`, `sql.row`, and `sql.conn` via `pub open`; inspect individual submodules directly with `sidra doc`.)
 
 ```sh
-geisha check
-geisha doc sql.value
-geisha doc sql.row
-geisha doc sql.conn
-geisha doc sql.dsl
-geisha doc sql.migrate
-geisha test
+sidra check
+sidra doc sql.value
+sidra doc sql.row
+sidra doc sql.conn
+sidra doc sql.dsl
+sidra doc sql.migrate
+sidra test
 ```

@@ -1,4 +1,4 @@
-// Pure-Geisha unit tests for `sql.gsa` (`tests/spec.gsa`).
+// Pure-Sidra unit tests for `sql.sdr` (`tests/spec.sdr`).
 // Exercises `SqlVal`, `ToSql`/`FromSql`, `ToRow` Generic deriving, `RowDecoder`,
 // `bindNamedSql`, `SqlConn` mock backend, `withTx`, `sql.dsl`, and `sql.migrate`.
 
@@ -51,7 +51,7 @@ instance Eq OrderRecord {
 
 data InnerDup : ToRow { x: Int }
 data OuterDup : ToRow { a: InnerDup, b: InnerDup }
-data PosPair : ToRow(Int, String)
+data PosPair(Int, String) : ToRow
 
 data MockConn {
     MkMockConn {
@@ -123,8 +123,8 @@ def testValuesAndGenericToRow(): Result Void String = {
     let raw = bytesFromList([0, 255, 65, 0, 66]);
     assertTrue("bytesLen == 5", bytesLen(raw) == 5)?;
     assertTrue("bytesEq roundtrip", bytesEq(raw, bytesFromList(bytesToList(raw))))?;
-    let sbytes = bytesFromStr("geisha");
-    assertTrue("bytesToStr roundtrip", bytesToStr(sbytes) == "geisha")?;
+    let sbytes = bytesFromStr("sidra");
+    assertTrue("bytesToStr roundtrip", bytesToStr(sbytes) == "sidra")?;
 
     let optNone: Option Int = None;
     let optSome: Option Int = Some(42);
@@ -408,9 +408,9 @@ def runAll(): Result Void String = {
 }
 
 def main(): Void = {
-    printLn("Running sql.gsa test suite...");
+    printLn("Running sql.sdr test suite...");
     match runAll() {
         Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
-        Ok(_) -> printLn("  [PASS] sql.gsa: SqlBytes, ToSql/FromSql, Generic ToRow, RowDecoder, named bind, SqlConn, withTx, DSL"),
+        Ok(_) -> printLn("  [PASS] sql.sdr: SqlBytes, ToSql/FromSql, Generic ToRow, RowDecoder, named bind, SqlConn, withTx, DSL"),
     }
 }

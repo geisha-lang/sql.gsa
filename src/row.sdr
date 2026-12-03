@@ -4,7 +4,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev}
 use std.str.{intToStr}
-use std.map.{StrMap, strMapNew, strMapInsert, strMapGet, strMapContains}
+use std.map.{Map, mapNew, mapInsert, mapGet, mapContains}
 use sql.value.{
     SqlBytes, SqlVal, SqlNull,
     SqlErr, ErrNotFound, ErrDecode, ErrNullValue, ErrTypeMismatch,
@@ -16,7 +16,7 @@ use sql.value.{
 pub data SqlRow {
     MkSqlRow {
         colNames: ImmArray String,
-        colIndex: StrMap Int,
+        colIndex: Map String Int,
         values: ImmArray SqlVal,
     },
 }
@@ -25,7 +25,7 @@ pub data SqlRow {
 pub data SqlRows {
     MkSqlRows {
         colNames: ImmArray String,
-        colIndex: StrMap Int,
+        colIndex: Map String Int,
         rows: ImmArray (ImmArray SqlVal),
     },
 }
@@ -53,7 +53,7 @@ verified def iaGetRowOpt(arr: ImmArray (ImmArray SqlVal), idx: Int): Option (Imm
 
 verified def iaRowsToList(
     colNames: ImmArray String,
-    colIndex: StrMap Int,
+    colIndex: Map String Int,
     rows: ImmArray (ImmArray SqlVal)
 ): List SqlRow = {
     let n = immArrayLen(rows);
@@ -75,8 +75,8 @@ verified def iaRowsToList(
 }
 
 /// Build a column-name index map from column names (first occurrence wins on duplicate names).
-pub verified def buildColIndex(names: ImmArray String): StrMap Int = {
-    let m: StrMap Int = strMapNew();
+pub verified def buildColIndex(names: ImmArray String): Map String Int = {
+    let m: Map String Int = mapNew();
     let n = immArrayLen(names);
     let i = cellNew(0);
     while (cellGet(i) < n)
@@ -84,7 +84,7 @@ pub verified def buildColIndex(names: ImmArray String): StrMap Int = {
     {
         let idx = cellGet(i);
         let cname = immArrayGet(names, idx);
-        if (!strMapContains(m, cname)) strMapInsert(m, cname, idx) else ();
+        if (!mapContains(m, cname)) mapInsert(m, cname, idx) else ();
         cellSet(i, idx + 1)
     };
     m
@@ -144,7 +144,7 @@ pub verified def rowGetValAt(row: SqlRow, idx: Int): Result SqlVal SqlErr =
 
 /// Get raw `SqlVal` by column name.
 pub verified def rowGetVal(row: SqlRow, name: String): Result SqlVal SqlErr =
-    match strMapGet(row.colIndex, name) {
+    match mapGet(row.colIndex, name) {
         None -> Err(sqlDecodeErr(ErrNotFound, name, "column '" + name + "' not found")),
         Some(idx) -> rowGetValAt(row, idx),
     }
@@ -230,7 +230,7 @@ pub verified def decodeRow(dec: RowDecoder a, row: SqlRow): Result a SqlErr = ma
 verified def iaDecodeRows(
     dec: RowDecoder a,
     colNames: ImmArray String,
-    colIndex: StrMap Int,
+    colIndex: Map String Int,
     rows: ImmArray (ImmArray SqlVal)
 ): Result (List a) SqlErr = {
     let n = immArrayLen(rows);

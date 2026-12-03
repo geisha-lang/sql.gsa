@@ -5,7 +5,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
 use std.str.{intToStr}
-use std.map.{StrMap, strMapNew, strMapInsert, strMapGet, strMapContains}
+use std.map.{Map, mapNew, mapInsert, mapGet, mapContains}
 use sql.value.{
     SqlVal, SqlParam, SqlErr, ErrNotFound, ErrDecode, ErrSyntax,
     sqlErr, ToRow, toRowFields
@@ -215,12 +215,12 @@ pub verified def bindNamedSql(
     sql: String,
     named: List SqlParam
 ): Result (String, List SqlVal) SqlErr = {
-    let map: StrMap SqlVal = strMapNew();
+    let map: Map String SqlVal = mapNew();
     let curP = cellNew(named);
     while (match cellGet(curP) { Nil -> false, _ -> true }) {
         match cellGet(curP) {
             Cons(SqlParam(k, v), rest) -> {
-                strMapInsert(map, normalizeParamKey(k), v);
+                mapInsert(map, normalizeParamKey(k), v);
                 cellSet(curP, rest)
             },
             Nil -> (),
@@ -267,7 +267,7 @@ pub verified def bindNamedSql(
                 let start = idx + 1;
                 let end = scanIdentEnd(sql, start, n);
                 let pname = strSlice(sql, start, end);
-                match strMapGet(map, pname) {
+                match mapGet(map, pname) {
                     None -> {
                         cellSet(hasErr, true);
                         cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, "missing named SQL parameter ':" + pname + "'")))
@@ -396,7 +396,7 @@ verified def validateRowFields(opName: String, fields: List (String, SqlVal)): R
     match fields {
         Nil -> Err(sqlErr(ErrSyntax, 0, 0, opName + " requires at least one named field")),
         _ -> {
-            let seen: StrMap Bool = strMapNew();
+            let seen: Map String Bool = mapNew();
             let cur = cellNew(fields);
             let errCell: Cell (Option SqlErr) = cellNew(None);
             while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
@@ -404,10 +404,10 @@ verified def validateRowFields(opName: String, fields: List (String, SqlVal)): R
                     Cons((cname, _), rest) -> {
                         if (!isValidColName(cname)) {
                             cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, opName + ": invalid column name '" + cname + "' (positional tuple or unnamed fields are not supported by ToRow)")))
-                        } else if (strMapContains(seen, cname)) {
+                        } else if (mapContains(seen, cname)) {
                             cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, opName + ": duplicate column name '" + cname + "' (nested structs with colliding field names must be flattened)")))
                         } else {
-                            strMapInsert(seen, cname, true)
+                            mapInsert(seen, cname, true)
                         };
                         cellSet(cur, rest)
                     },

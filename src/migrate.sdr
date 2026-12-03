@@ -3,7 +3,7 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, i64ToStr, strContains}
-use std.map.{StrMap, strMapNew, strMapInsert, strMapGet}
+use std.map.{Map, mapNew, mapInsert, mapGet}
 use sql.value.{SqlVal, SqlErr, ErrState, ErrSyntax, sqlErr, sqlInt, sqlText}
 use sql.row.{rowsCount, rowAt, rowGetAt, i64, text, fieldAt, decodeRow}
 use sql.conn.{SqlConn, dbDialect, renderPlaceholder, dbExec, dbQuery, withTx, execSimple}
@@ -47,9 +47,9 @@ pub def schemaVersion(conn): forall c. (SqlConn c) => c -> Result Int64 SqlErr =
             else Err(e),
     }
 
-def loadAppliedMigrations(conn): forall c. (SqlConn c) => c -> Result (StrMap String, Int64) SqlErr = {
+def loadAppliedMigrations(conn): forall c. (SqlConn c) => c -> Result (Map String String, Int64) SqlErr = {
     let rs = dbQuery(conn, "SELECT version, name FROM _schema_migrations ORDER BY version ASC", Nil)?;
-    let map: StrMap String = strMapNew();
+    let map: Map String String = mapNew();
     let maxVer = cellNew(intToI64(0));
     let n = rowsCount(rs);
     let i = cellNew(0);
@@ -79,7 +79,7 @@ def loadAppliedMigrations(conn): forall c. (SqlConn c) => c -> Result (StrMap St
                                 cellSet(errCell, Some(e))
                             },
                             Ok(nm) -> {
-                                strMapInsert(map, i64ToStr(v), nm);
+                                mapInsert(map, i64ToStr(v), nm);
                                 if (v > cellGet(maxVer)) cellSet(maxVer, v) else ()
                             },
                         }
@@ -136,7 +136,7 @@ pub def migrate(conn, migrations: List Migration): forall c. (SqlConn c) => (c, 
                 Cons(m, rest) -> {
                     let v64 = intToI64(m.version);
                     let vKey = i64ToStr(v64);
-                    match strMapGet(appliedMap, vKey) {
+                    match mapGet(appliedMap, vKey) {
                         Some(existingName) ->
                             if (existingName != m.name) {
                                 cellSet(errCell, Some(sqlErr(ErrState, 0, 0, "migration v" + vKey + " name mismatch: recorded '" + existingName + "', got '" + m.name + "'")))
